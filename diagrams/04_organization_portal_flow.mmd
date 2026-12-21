@@ -1,0 +1,33 @@
+flowchart TD
+    %% Organization Portal Flow (Web) - Fleet Company Admin
+    START(["Public Web: Request Access"]) --> FORM["Fill Organization Request (POST /organizations)\n- Company Data, NIT, City, Taxi Y/N\n- Legal Rep & Transport Auth (if Taxi)\n- Admin Account (Email + Password)\n- Bank Account (Company Name)\n- Docs: RUT, Chamber (<=30d), Rep ID, Bank Cert, etc."]
+    FORM --> PENDING["Status: PENDING\n'We will review your request'"]
+    PENDING --> SA_REV{"Superadmin Review"}
+    SA_REV -->|ON_HOLD| FIX["Correct & Resubmit"] --> PENDING
+    SA_REV -->|REJECTED| REJ(["Request Rejected"])
+    SA_REV -->|APPROVED| LOGIN["Sign In to Organization Portal\nEmail + Password (POST /auth/login)"]
+
+    LOGIN --> PORTAL["Organization Portal (6 Tabs + Notifications)"]
+
+    PORTAL --> T_DRV["Tab 1: Drivers\n- Add Fleet Driver (INVITED + SMS)\n- View Status, Docs, Mapped Vehicle, On Duty\n- Rides by Month, Fares, Ratings\n- Deactivate or Remove from Fleet (not on trip)"]
+
+    PORTAL --> T_VEH["Tab 2: Vehicles\n- Register Fleet Vehicle + Ownership Docs\n- View Suggested/Confirmed Ride Options\n- Map / Unmap Approved Driver\n  (Same City & Kind, Driver Off Duty)\n- Deactivate Vehicle"]
+
+    PORTAL --> T_RIDES["Tab 3: Rides\n- View Fleet Rides\n- Filter by Month & Driver\n- Fare, Payment Method, Status"]
+
+    PORTAL --> T_EARN["Tab 4: Earnings & Payouts\n- Monthly Card Earnings (85%)\n- Open Cash Dues (15%)\n- Net Payout (1st Business Day 09:00, min 20k)\n- Pay Dues (7-day Wompi Link)\n- Update Bank Account (48h hold)"]
+
+    PORTAL --> T_SUP["Tab 5: Support Tickets\n- Raise Ticket\n- Follow Resolution Status"]
+
+    PORTAL --> T_COMP["Tab 6: Company\n- Read-Only Company Profile\n- Review & Bank Status"]
+
+    T_DRV -->|Fleet Driver Signs In| DRV_APP["Driver Completes App & Gets Approved"]
+    DRV_APP --> T_VEH
+    T_EARN -->|Dues > 7d or > 100k x Active Drivers| DUTY_BLK["All Fleet Drivers Blocked\nfrom Going On Duty"]
+
+    classDef tab fill:#4338ca,stroke:#3730a3,color:#ffffff;
+    classDef decision fill:#b45309,stroke:#92400e,color:#ffffff;
+    classDef alert fill:#b91c1c,stroke:#991b1b,color:#ffffff;
+    class T_DRV,T_VEH,T_RIDES,T_EARN,T_SUP,T_COMP tab;
+    class SA_REV decision;
+    class REJ,DUTY_BLK alert;

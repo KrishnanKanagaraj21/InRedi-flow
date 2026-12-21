@@ -1,0 +1,74 @@
+flowchart TB
+    %% Entire Inredi Phase 1 Application Architecture & End-to-End Flow
+    subgraph INTERFACES["4 Interfaces & Roles"]
+        direction LR
+        CA["Customer App\n(Android / iOS)\nAdults 18+ & Teens 14-17\nPhone + SMS OTP"]
+        DA["Driver App\n(Android / iOS)\nDirect & Fleet Drivers\nPhone + SMS OTP"]
+        OA["Organization Portal\n(Web)\nFleet Company Admin\nEmail + Password"]
+        SA["Superadmin Portal\n(Web)\nInredi Operations Team\nEmail + Password"]
+    end
+
+    subgraph ONBOARDING["1. Onboarding & Approval"]
+        ORG_REQ["Org Request Form\n(Public Web)\nCompany, Bank, Docs"] --> SA_REV["Superadmin Review\nPENDING -> APPROVED /\nON_HOLD / REJECTED\n(+ valid_until dates)"]
+        DRV_APP["Direct Driver Apply\nor Fleet Driver Invited\n(+ Vehicle & Docs)"] --> SA_REV
+        SA_REV -->|Org Approved| OA_ACT["Org Admin Active\nAdds Fleet Drivers & Vehicles\nMaps Driver to Vehicle"]
+        SA_REV -->|Driver & Vehicle Approved\nRide Options Confirmed| DRV_RDY["Driver Ready\nfor Duty"]
+        OA_ACT --> DRV_RDY
+    end
+
+    subgraph BOOKING["2. Quote, Booking & Payment Hold"]
+        Q_REQ["Rider: Set Pickup & Dropoff\n(Same Active City: BOG/MED/CLO)"] --> FARE_CALC["Server Fare Engine\nGoogle Routes + Code Constants\n(TAXI_METER / PRIVATE_SIMPLE)\n5-min Signed Quote Token"]
+        FARE_CALC --> RIDER_SEL["Choose Rider & Payment\nMe / Guest / Teen\nCash or Saved Card"]
+        RIDER_SEL -->|Teen Ride| TEEN_APP["Adult Approves in 3 min\nwith Adult's Card"]
+        TEEN_APP -->|Approved| PAY_CHK
+        RIDER_SEL -->|Self or Guest| PAY_CHK{"Payment Method?"}
+        PAY_CHK -->|Card| WOMPI_HOLD["Wompi Card Hold\n(Blocks if Unpaid Fare\nor Card Blocked)"]
+        PAY_CHK -->|Cash / Nequi / Transfer| DISPATCH
+        WOMPI_HOLD -->|Hold Authorized| DISPATCH
+    end
+
+    subgraph DISPATCH["3. 3-Wave Dispatch (Server + Redis GEO)"]
+        W1["Wave 1: 0-15s\nUp to 5 drivers <= 1.5 km"] --> W2["Wave 2: 15-30s\nUp to 5 drivers <= 3.5 km"]
+        W2 --> W3["Wave 3: 30-45s\nUp to 5 drivers <= 6.0 km"]
+        W3 -->|No Winner in 45s| RETRY["Retry Available (30s)\nor Cancel"]
+        W1 & W2 & W3 -->|First Valid Accept| ASSIGNED["Driver Assigned\n4-digit PIN Generated\n(SMS PIN to Guest if Guest)"]
+    end
+
+    subgraph TRIP["4. Trip Execution & Safety"]
+        ASSIGNED --> ARR["Driver Arrived (<= 150m)\n5-min No-Show Timer"]
+        ARR -->|Valid 4-digit PIN| IN_PROG["Trip In Progress\nLive GPS (4s) + Chat\nStuck Trip Monitor"]
+        ARR -->|5 min elapsed| NOSHOW["NO_SHOW (Fare COP 0)"]
+        IN_PROG -->|SOS Button| SOS_FLOW["SOS Case Opened\nCall 123 + Alert Contacts\n+ Superadmin Sound Alert"]
+        IN_PROG -->|End / Early End| END_TRIP["Trip Ended\nNormal: Locked Fare\nEarly: Re-priced <= Quote\nSafety: COP 0 + Ticket"]
+    end
+
+    subgraph MONEY["5. Settlement, Split & Payouts"]
+        END_TRIP -->|Card Ride| CAPTURE["Wompi Capture\n(or Direct Charge / Link)\nAvailable after 48h"]
+        END_TRIP -->|Cash Ride| CASH_CONF["Driver Confirms Cash\n15% Commission -> Dues\n(Shortfall -> Ticket)"]
+        CAPTURE --> SPLIT["85% Driver / Org Earning\n15% Inredi (incl. 19% IVA)"]
+        CASH_CONF --> DUES["Dues Netted at Payout\nor 7-day Payment Link\n(>7d or >100k Blocks Duty)"]
+        SPLIT --> PAYOUT["Scheduled Wompi Payouts\n(Min COP 20,000)\nDirect: Mon 09:00\nFleet Org: 1st Bus. Day 09:00"]
+        DUES --> PAYOUT
+        END_TRIP --> POST["Ratings (7 days)\nSupport Tickets & Refunds"]
+    end
+
+    CA --> Q_REQ
+    CA --> TEEN_APP
+    CA --> SOS_FLOW
+    DA --> DRV_APP
+    DA --> DRV_RDY
+    DA --> END_TRIP
+    OA --> ORG_REQ
+    OA --> OA_ACT
+    SA --> SA_REV
+    SA --> SOS_FLOW
+    SA --> POST
+
+    classDef iface fill:#1e3a8a,stroke:#1e40af,color:#ffffff,stroke-width:2px;
+    classDef gate fill:#b45309,stroke:#92400e,color:#ffffff;
+    classDef success fill:#047857,stroke:#065f46,color:#ffffff;
+    classDef alert fill:#b91c1c,stroke:#991b1b,color:#ffffff;
+    class CA,DA,OA,SA iface;
+    class PAY_CHK gate;
+    class ASSIGNED,PAYOUT success;
+    class SOS_FLOW,NOSHOW alert;

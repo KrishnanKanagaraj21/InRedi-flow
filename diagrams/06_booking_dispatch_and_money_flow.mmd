@@ -1,0 +1,52 @@
+flowchart LR
+    %% Core Booking, Dispatch & Money Settlement Flow
+    subgraph BOOKING_STATE["Booking Lifecycle"]
+        Q["Quote (5 min)\nSigned Token"] --> B["POST /bookings"]
+        B -->|Teen| PA["PENDING_APPROVAL\n(3 min Adult Timer)"]
+        PA -->|Declined / Expired| END_DEC(["DECLINED / EXPIRED"])
+        PA -->|Approved| PP
+        B -->|Self / Guest| PP{"Payment Method?"}
+        PP -->|Card| HOLD["PAYMENT_PENDING\nWompi Hold"]
+        HOLD -->|Declined| PFAIL(["PAYMENT_FAILED\n(Pay Cash)"])
+        HOLD -->|Authorized| SRCH
+        PP -->|Cash| SRCH
+
+        SRCH["SEARCHING (45s)\nW1: 1.5km (0-15s)\nW2: 3.5km (15-30s)\nW3: 6.0km (30-45s)"]
+        SRCH -->|No Accept in 45s| RETRY["RETRY_AVAILABLE\n(30s Window)"]
+        RETRY -->|Retry| SRCH
+        RETRY -->|Timeout| NODRV(["NO_DRIVER"])
+        SRCH -->|Customer Cancels| CANC(["CANCELLED"])
+
+        SRCH -->|1st Driver Accepts| ASG["ASSIGNED\n4-digit PIN + Chat"]
+        ASG -->|Driver Releases| SRCH
+        ASG -->|Driver <= 150m| ARR["ARRIVED\n5-min Wait"]
+        ARR -->|5 min No Rider| NS(["NO_SHOW (COP 0)"])
+        ARR -->|Valid PIN| INP["IN_PROGRESS\nGPS 4s + Stuck Check"]
+        INP -->|Normal / Stuck Close| COMP["COMPLETED\n(Locked Fare)"]
+        INP -->|Early End| EAR["ENDED_EARLY\n(Re-priced or COP 0)"]
+    end
+
+    subgraph MONEY_STATE["Settlement, Commission & Payouts"]
+        COMP & EAR -->|Card| CAP{"Hold Valid?"}
+        CAP -->|Yes| W_CAP["Wompi Capture\n(or Partial / Refund Diff)"]
+        CAP -->|Expired| W_DIR["Direct Card Charge"]
+        W_DIR -->|Fails| UNPAID["UNPAID Fare\n7-day Payment Link\n(Blocks New Bookings)"]
+        UNPAID -->|Paid| EARN_REC
+        W_CAP & W_DIR -->|Captured| EARN_REC["85% Earning Created\n(Available after 48h)"]
+
+        COMP & EAR -->|Cash| CASH_CHK{"Driver Cash\nConfirmation"}
+        CASH_CHK -->|FULL| DUES_REC["15% Dues Created\n(OPEN)"]
+        CASH_CHK -->|SHORT / REFUSED / DISPUTED| TKT["Support Ticket\n(Dues Paused)"]
+
+        EARN_REC --> NET["Scheduled Payout Run\nDirect: Mon 09:00\nOrg: 1st Bus. Day 09:00"]
+        DUES_REC --> NET
+        NET -->|Net >= COP 20,000| WOMPI_OUT["Wompi Payout\n(48h Bank Change Hold)"]
+        NET -->|Net < 0: Remaining Dues| DUES_LNK["7-day Wompi Link\n(>7d or >100k Blocks Duty)"]
+    end
+
+    classDef state fill:#0f766e,stroke:#115e59,color:#ffffff;
+    classDef money fill:#1d4ed8,stroke:#1e40af,color:#ffffff;
+    classDef stop fill:#b91c1c,stroke:#991b1b,color:#ffffff;
+    class SRCH,ASG,ARR,INP,COMP,EAR state;
+    class EARN_REC,DUES_REC,NET,WOMPI_OUT money;
+    class END_DEC,PFAIL,NODRV,CANC,NS,UNPAID,DUES_LNK stop;

@@ -1,0 +1,29 @@
+flowchart TD
+    %% Superadmin Portal Flow (Web) - Inredi Operations Team
+    SEED[".env Seed\nFirst Superadmin Created"] --> LOGIN["Sign In (POST /auth/login)\nEmail + Password"]
+    LOGIN --> PORTAL["Superadmin Portal (10 Tabs + Live Alerts)"]
+
+    PORTAL --> T1["1. Dashboard\n- Live Searches & Trips\n- Open SOS Count\n- Pending Reviews Count\n- Next Payout & Wompi Balance Alert"]
+
+    PORTAL --> T2["2. Organizations\n- Review Requests: Approve / Hold / Reject\n- Review Bank Account\n- Activate / Deactivate (with reason)"]
+
+    PORTAL --> T3["3. Drivers\n- Verification Queue & All Drivers\n- Approve (enter valid_until dates) / Hold / Reject\n- Review Payout Account\n- Record Bank Transfer Dues Payment\n- Update Lost Phone / Activate / Deactivate"]
+
+    PORTAL --> T4["4. Vehicles\n- Verification Queue & All Vehicles\n- Approve (valid_until dates + Confirm Ride Options)\n- Edit Ride Options Later\n- Activate / Deactivate"]
+
+    PORTAL --> T5["5. Customers\n- Search by Phone or Name\n- Review Teen Family Links (Approve / Hold / Reject)\n- View Guests, Bookings, Tickets\n- Update Lost Phone / Safety Ban (Deactivate)"]
+
+    PORTAL --> T6["6. Bookings\n- Filter: City, Status, Date, Live, Stuck\n- View Timeline, Fare, Payment, Cash, Chat\n- Close Stuck Trip (COMPLETED + reason)"]
+
+    PORTAL --> T7["7. Payouts\n- View Weekly & Monthly Cycles\n- Monitor Status: PENDING / SUBMITTED /\n  PAID / FAILED / WAITING_FUNDS"]
+
+    PORTAL --> T8["8. SOS (Live Sound Alert)\n- View Open Cases + Last GPS on Map\n- Acknowledge -> Resolve with Note"]
+
+    PORTAL --> T9["9. Support Tickets\n- Filter by Category & Status\n- Resolve with Note\n- Initiate Card Refund (Full or Partial:\n  85% Driver Earning / 15% Inredi)"]
+
+    PORTAL --> T10["10. Logs (Audit Trail)\n- superadmin_logs, admin_logs,\n  customer_logs, driver_logs\n- Filter by Actor, Action, Date"]
+
+    classDef tab fill:#7c2d12,stroke:#9a3412,color:#ffffff;
+    classDef sos fill:#b91c1c,stroke:#991b1b,color:#ffffff;
+    class T1,T2,T3,T4,T5,T6,T7,T9,T10 tab;
+    class T8 sos;

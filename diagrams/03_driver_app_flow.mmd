@@ -1,0 +1,56 @@
+flowchart TD
+    %% Driver App Flow (Android & iOS) - Direct & Fleet Drivers
+    START(["Launch Driver App"]) --> OTP["Sign In with Phone + SMS OTP"]
+    OTP --> TYPE{"Existing Fleet\nInvite Found?"}
+
+    TYPE -->|Yes: INVITED| FLEET_APP["Complete Fleet Application\nPersonal Data, Licence, Selfie\n(No Payout Account needed)"]
+    TYPE -->|No: New Direct| DIR_APP["Apply as Independent Driver\n1. City & Vehicle Category (Fixed)\n2. Personal Data, ID, Selfie, Licence\n3. Vehicle Details & Ownership Docs\n4. Payout Account (Optional at sign-up)"]
+
+    FLEET_APP & DIR_APP --> SUBMIT["Submit for Review\nStatus: PENDING"]
+    SUBMIT --> REV{"Superadmin Review"}
+    REV -->|ON_HOLD| FIX["Fix Noted Issues\n& Resubmit"] --> SUBMIT
+    REV -->|REJECTED| REJ(["Application Rejected"])
+    REV -->|APPROVED| HOME
+
+    HOME["Driver Home\nOn Duty / Off Duty Toggle\nDocs, Vehicle, Ratings, Help, Notifications"]
+    HOME -->|Direct Driver| EARN["Pagos Pendientes & Dues\n- Weekly Card Earnings (Mon 09:00, min 20k)\n- 48h Settlement Hold\n- Open Cash Dues & Pay Now Link"]
+
+    HOME -->|Tap Go On Duty| DUTY_CHK{"All Eligibility\nChecks Pass?"}
+    DUTY_CHK -->|Failed| BLOCKERS["Duty Blocked (403)\nLists All Blockers:\nExpired Docs / Dues >7d or >100k /\nNo Mapped Vehicle / Stale GPS"]
+    BLOCKERS -->|Upload Renewal or Pay Dues| HOME
+
+    DUTY_CHK -->|Passed| ON_DUTY["ON DUTY\nSending GPS every 10s\nMax 3 Open Offers"]
+    ON_DUTY -->|Offer Received| OFFER{"Offer Card (15s)\nPickup, Distance, Fare,\nPayment Method, Rider Rating"}
+    OFFER -->|Decline / 15s Expired| ON_DUTY
+    OFFER -->|Accept: First Wins| ASSIGNED["Assigned to Booking\nNavigate to Pickup\nChat + SOS + Release Before Pickup"]
+
+    ASSIGNED -->|Release Ride| ON_DUTY
+    ASSIGNED -->|Within 150m & GPS <= 50m| ARRIVE["Tap Arrived\n5-min No-Show Timer Starts"]
+
+    ARRIVE -->|5 min Passed, No Rider| NOSHOW["Tap No Show\nFare COP 0 -> Back to Duty"]
+    ARRIVE -->|Rider Gives PIN| PIN_CHK{"Enter 4-digit PIN\n(5 wrong -> 1 min lock)"}
+    PIN_CHK -->|Valid PIN| IN_PROG["Trip In Progress\nGPS every 4s + Chat + SOS"]
+
+    IN_PROG -->|Stuck Check: 3x Time+60m or 30m No GPS| PROMPT["'Did your trip end?'\nEnd Ride or Still on Trip"]
+    PROMPT -->|Still on Trip| IN_PROG
+    PROMPT -->|End Ride| END_CHOICE
+    IN_PROG -->|Tap End Ride| END_CHOICE{"How did trip end?"}
+
+    END_CHOICE -->|Normal End| FARE_NORM["Locked Quoted Fare"]
+    END_CHOICE -->|Rider Asked Early| FARE_EARLY["Re-priced on Actual GPS Distance\n(Capped at Quoted Fare)"]
+    END_CHOICE -->|Safety Stop| FARE_SAFE["Fare COP 0\n+ Auto Safety Ticket"]
+
+    FARE_NORM & FARE_EARLY --> PAY_TYPE{"Payment Method?"}
+    PAY_TYPE -->|Card| CARD_DONE["Server Captures Card\n85% Added to Pending Earnings\n(Available after 48h)"]
+    PAY_TYPE -->|Cash / Nequi / Transfer| CASH_UI["Cash at Drop-off Screen\nConfirm Payment Received\nor Report Shortfall/Refusal"]
+    CASH_UI -->|Full Cash| DUES_REC["15% Commission Added to Dues"]
+    CASH_UI -->|Short / Refused / Disputed| TICKET["Support Ticket Opened\n(No Dues until Resolved)"]
+
+    CARD_DONE & DUES_REC & TICKET & FARE_SAFE --> RATE["Rate Rider (1-5 Stars, 7 days)"] --> ON_DUTY
+
+    classDef screen fill:#1d4ed8,stroke:#1e40af,color:#ffffff;
+    classDef decision fill:#b45309,stroke:#92400e,color:#ffffff;
+    classDef alert fill:#b91c1c,stroke:#991b1b,color:#ffffff;
+    class HOME,ON_DUTY,ASSIGNED,IN_PROG,CASH_UI,EARN screen;
+    class TYPE,REV,DUTY_CHK,OFFER,PIN_CHK,END_CHOICE,PAY_TYPE decision;
+    class BLOCKERS,REJ,NOSHOW,FARE_SAFE alert;

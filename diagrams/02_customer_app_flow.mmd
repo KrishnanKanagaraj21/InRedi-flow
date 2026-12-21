@@ -1,0 +1,51 @@
+flowchart TD
+    %% Customer App Flow (Android & iOS) - Adult 18+ & Teen 14-17
+    START(["Launch Customer App"]) --> AUTH["Sign In / Sign Up\nPhone + 6-digit SMS OTP\n(Name, Email, Birth Date, Terms & Privacy)"]
+    AUTH --> HOME["Home Screen\nMap + Current Location\n'Where to?' + Notification Bell"]
+
+    HOME -->|Profile Menu| PROF["Profile & Settings\n- Saved Places (max 10)\n- Emergency Contacts (max 5)\n- Saved Guests & Cards\n- Family Links (Invite Teen 14-17)\n- Delete Account (30-day grace)"]
+    HOME -->|Help Menu| HELP["Help & Support\nRaise Ticket: Refund Request,\nLost Item, Payment, Other"]
+    HOME -->|Unpaid Fare Banner| UNPAID["Pay Unpaid Fare\nWompi Payment Link\nor Another Saved Card"]
+
+    HOME -->|Enter Destination| QUOTE["Request Quote (POST /quotes)\nSame Active City (BOG / MED / CLO)\nFixed Fare + 5-min Quote Token"]
+    QUOTE -->|Outside City| ERR_CITY["Error: CITY_NOT_AVAILABLE"]
+    QUOTE -->|Valid Options| SHEET["Ride Sheet\nSelect Ride Option (InRedi Taxi)\nView Fare Breakdown"]
+
+    SHEET --> WHO{"Who Travels?"}
+    WHO -->|Me| PAY_SEL
+    WHO -->|Someone Else| GUEST["Select / Add Guest\nSaved List, Phone Contacts,\nor New Name + Phone"]
+    WHO -->|My Teen 14-17| TEEN_WAIT["Teen Requests Ride\n3-min Countdown\nWaiting for Adult Approval"]
+
+    TEEN_WAIT -->|Adult Phone Notification / SMS| ADULT_APP{"Adult Approves\n& Picks Card?"}
+    ADULT_APP -->|Declined / 3-min Timeout| TEEN_END(["Booking Declined / Expired"])
+    ADULT_APP -->|Approved| HOLD
+
+    GUEST --> PAY_SEL{"Payment Method?\n(Blocked if Unpaid Fare)"}
+    PAY_SEL -->|Cash / Nequi / Transfer| SEARCH
+    PAY_SEL -->|Saved Card| HOLD{"Wompi Card Hold\n(up to 10 min)"}
+    HOLD -->|Hold Declined| CARD_FAIL["Card Blocked for Rides\nPrompt: Pay Cash Instead"]
+    HOLD -->|Hold Authorized| SEARCH
+
+    SEARCH["Searching Drivers (45s)\nWaves 1 (1.5km) -> 2 (3.5km) -> 3 (6km)\nCan Cancel Free"]
+    SEARCH -->|No Driver in 45s| RETRY{"Search Again\nwithin 30s?"}
+    RETRY -->|Yes| SEARCH
+    RETRY -->|No / Timeout| NO_DRV(["Booking: NO_DRIVER"])
+
+    SEARCH -->|Driver Accepted| ASSIGNED["Driver Assigned\nDriver Name, Photo, Rating, Plate, Make, Colour\n4-digit Pickup PIN (SMS to Guest if Guest)\nLive Map + Chat + Cancel (Free)"]
+    ASSIGNED -->|Driver Arrived <= 150m| ARRIVED["Driver Arrived\nShare 4-digit PIN\n(5-min No-Show Window)"]
+    ARRIVED -->|Driver Enters PIN| TRIP["Trip In Progress\nLive Map + Trip Chat\n(Adult gets Teen Updates)"]
+    ARRIVED -->|5 min No-Show| NOSHOW(["Trip Cancelled: NO_SHOW\nFare COP 0"])
+
+    ASSIGNED & TRIP -->|Emergency| SOS["SOS Screen\nCall 123 + Alert Inredi\n& Emergency Contacts"]
+
+    TRIP -->|Trip Ended| RECEIPT["Receipt Screen\nFare Breakdown, Payment Status\nTax Note"]
+    RECEIPT -->|Card Capture Failed| UNPAID
+    RECEIPT --> RATE["Rate Driver (within 7 days)\n1-5 Stars + Optional Comment"]
+    RATE --> HOME
+
+    classDef screen fill:#0f766e,stroke:#115e59,color:#ffffff;
+    classDef decision fill:#b45309,stroke:#92400e,color:#ffffff;
+    classDef alert fill:#b91c1c,stroke:#991b1b,color:#ffffff;
+    class HOME,SHEET,ASSIGNED,TRIP,RECEIPT,PROF screen;
+    class WHO,ADULT_APP,PAY_SEL,HOLD,RETRY decision;
+    class SOS,ERR_CITY,CARD_FAIL,NOSHOW alert;
