@@ -1,94 +1,98 @@
 sequenceDiagram
     autonumber
-    title Inredi Phase 1 — Payment Settlement, Cash Confirmation, Refunds & Wompi Webhooks
+    title Inredi Phase 1 — Async Settlement, Cash Recovery, 7-Day Guarantee, Manual Refunds & Webhooks
 
     actor Driver as Driver
     actor Customer as Customer (Payer)
     actor Superadmin as Superadmin
     participant Backend as FastAPI Backend (/api/v1)
-    participant Database as PostgreSQL
-    participant Wompi as Wompi Gateway
-    participant Celery as Celery (15-minute Check)
-    participant PushService as Push Notifications (FCM / APNs)
+    participant Database as PostgreSQL 16
+    participant Celery as Celery Worker & Beat
+    participant Wompi as Wompi (Dev Mock Until Cutover)
+    participant PushService as Push Notifications (FCM)
 
     %% =========================================================
-    %% 1. CARD SETTLEMENT AFTER TRIP END (ASYNC, NEVER BLOCKS END)
+    %% 1. ASYNC DIGITAL CHARGE AFTER DROP-OFF (NO PRE-AUTH HOLD)
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over Driver, Wompi: 1. Card Fare Settlement (Triggered After COMPLETED / ENDED_EARLY)
-        alt Hold Still Valid & final == quoted
-            Backend->>Wompi: Capture full hold (reference = payment.id)
-        else Hold Valid & final < quoted (Early End)
-            Backend->>Wompi: Partial capture (PARTIAL_CAPTURE)<br/>OR capture full + refund difference (CAPTURE_AND_REFUND / HOLD_DIFFERENCE)
-        else Hold Expired Before Capture
-            Backend->>Wompi: Direct charge on saved card (settlement_path = DIRECT_CHARGE)
-        end
+        Note over Driver, Wompi: 1. Post-Trip Card / Nequi Charge (Never Blocks Trip Completion)
+        Driver->>Backend: POST /driver/bookings/{id}/status {COMPLETED, end_token?}
+        Backend->>Database: Insert booking_payments (PROCESSING), booking_payment_attempts (#1, CREATED)<br/>+ outbox_events (CHARGE_PAYMENT) in one transaction
+        Backend-->>Driver: 200 OK ("Cobro en proceso" — next ride allowed at once)
 
-        alt Capture / Direct Charge Succeeds
-            Wompi-->>Backend: APPROVED (or webhook POST /webhooks/wompi)
-            Backend->>Database: payments.status=CAPTURED, captured_minor, captured_at, wompi_fee_minor
-            Backend->>Database: Insert earnings (type=CARD_FARE, 85% of final_fare,<br/>status=PENDING, available_at = captured_at + 48 hours)
-            Note right of Database: Payee is driver_id (DIRECT) or<br/>frozen bookings.organization_id (FLEET)
-        else Direct Charge Fails
-            Wompi-->>Backend: DECLINED
-            Backend->>Wompi: Create 7-day Wompi payment link
-            Wompi-->>Backend: {wompi_link_ref, link_url}
-            Backend->>Database: payments.status=UNPAID, link_url, link_expires_at=+7 days
-            Backend->>PushService: Notify Customer (FARE_UNPAID — blocks new bookings)
-            Customer->>Backend: POST /payments/{id}/settle {payment_source_id | method: LINK}
-            Wompi->>Backend: POST /webhooks/wompi (payment link paid / transaction approved)
-            Backend->>Database: payments.status = PAID_BY_LINK (or CAPTURED) + insert earnings (85%)
-            Note right of Customer: Unpaid fare cleared — customer can book again
+        Celery->>Database: Mark attempt status=SENT & sent_at BEFORE calling Wompi
+        Celery->>Wompi: Charge frozen total_minor once (reference: {payment_id}-{attempt_no})
+        Note right of Wompi: Temporary wompi_mock.py used in dev —<br/>production refuses to start with mock.
+
+        alt Webhook or Lookup: APPROVED
+            Wompi->>Backend: POST /webhooks/wompi (transaction.updated, signature checked)
+            Backend->>Database: Insert webhook_events (idempotent by checksum) -> 200 OK
+            Celery->>Database: Verify amount & currency -> attempt=APPROVED, payment=PAID
+            Celery->>Database: Create earnings (CARD_FARE 85% + TOLL 100%, UNPAID, available_at=+48 hours)<br/>Skip duplicate earning if already guaranteed
+        else Webhook or Lookup: DECLINED / ERROR / VOIDED
+            Celery->>Database: Attempt=DECLINED, payment=UNPAID, source decline_count += 1<br/>(2 declines -> RIDES_BLOCKED)
+            Celery->>PushService: Notify Customer (FARE_UNPAID — Pay now with card or Nequi)
+            Note right of Customer: UNPAID does NOT block Cash (if category allows).<br/>Card/Nequi booking pays old UNPAID fare first via POST /rider/booking-payments/{id}/settle.
+        else Timeout / No Answer
+            Celery->>Database: Payment stays UNKNOWN (never charged blindly again)
+            Celery->>Wompi: reconcile_wompi (every 5 min) looks up by reference
+            Note right of Celery: Still unresolved after 30 min -> opens review case (checked daily).<br/>Duplicate payment or amount mismatch -> auto PAYMENT ticket.
         end
     end
 
     %% =========================================================
-    %% 2. CASH RIDE CONFIRMATION
+    %% 2. UNPAID FARE REMINDERS & 7-DAY GUARANTEE
+    %% =========================================================
+    rect rgb(245, 238, 255)
+        Note over Celery, PushService: 2. Unpaid Reminders (Days 1, 3, 6) & Day-7 Guarantee
+        Celery->>Database: unpaid_guarantee (Hourly): scan UNPAID booking_payments
+        Celery->>PushService: Send reminders on days 1, 3 and 6 (no fines, no interest)
+        opt Day 7 Reached Without Payment
+            Celery->>Database: Verify PIN used, trip finished, plausible route,<br/>valid source at booking & no fraud sign
+            alt Eligible
+                Celery->>Database: Credit payee earnings once (is_guaranteed=true, available immediately)
+            else Exception / Fraud Sign
+                Celery->>Database: Open support review within 24 hours (guarantee_status=REVIEW)
+            end
+        end
+    end
+
+    %% =========================================================
+    %% 3. CASH RECOVERY & FOLLOW-UP
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over Driver, Database: 2. Cash Ride Confirmation at Drop-Off (No payments Row)
-        Driver->>Backend: POST /bookings/{id}/status {COMPLETED, cash: {status, collected_minor}}
-        alt cash.status == FULL
-            Backend->>Database: bookings.cash_status=FULL, cash_collected_minor=final_fare_minor
-            Backend->>Database: Insert dues (amount_minor = 15% of final fare, status=OPEN)
-        else cash.status == SHORT / REFUSED / DISPUTED
-            Backend->>Database: bookings.cash_status & cash_collected_minor recorded
-            Backend->>Database: Auto-insert support_tickets (raised_by=SYSTEM, category=CASH_SHORTFALL)
-            Note right of Database: Default: NO dues created until ticket resolved —<br/>rider's card is NEVER charged
+        Note over Driver, Database: 3. Cash Confirmation (Fixed Inline or Deferred PENDING Recovery)
+        alt Ordinary Fixed Cash (NONE / INCLUDED)
+            Driver->>Backend: POST /driver/bookings/{id}/status {COMPLETED, cash: {status, collected_minor}}
+        else ACTUAL Tolls or Priced Early Stop
+            Driver->>Backend: POST /driver/bookings/{id}/status {COMPLETED, end_token} -> cash_status=PENDING
+            Note right of Driver: Driver is released immediately, confirms total once collected
+            Driver->>Backend: POST /driver/bookings/{id}/status {COMPLETED, cash} (new Idempotency-Key)
+        end
+
+        alt FULL Cash Collected
+            Backend->>Database: Insert commission_dues (15% of base fare only, NOT tolls, status=OPEN)
+        else SHORT / REFUSED / DISPUTED
+            Backend->>Database: Record amount & auto-open CASH_SHORTFALL ticket (no dues until resolved)
+            Superadmin->>Backend: PATCH /superadmin/support-tickets/{id} {commission_action: CHARGE_FULL|CHARGE_PARTIAL|WAIVE, verified_fare_minor}
+        else No Report Within 30 Minutes (PENDING)
+            Celery->>Database: stuck_trips opens one follow-up ticket (no dues posted while pending)
         end
     end
 
     %% =========================================================
-    %% 3. SUPPORT REFUND FLOW (CARD RIDES ONLY)
+    %% 4. MANUAL REFUNDS & DISPUTES (FINANCE -> RIDER PAYMENTS)
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over Customer, Wompi: 3. Support Ticket & Card Refund (85% Driver / 15% Inredi)
-        Customer->>Backend: POST /support-tickets {category: REFUND_REQUEST, booking_id, refund_reason, description}
-        Backend->>Database: Insert support_tickets (status=OPEN)
-        Superadmin->>Backend: PATCH /support-tickets/{id} {status: RESOLVED, resolution_note, refund_minor}
-        Backend->>Database: Validate total refunded <= captured_minor
-        Backend->>Database: Insert refunds (reason=SUPPORT, status=REQUESTED, requested_by=Superadmin)
-        Backend->>Wompi: Request card refund for refund_minor
-        Wompi-->>Backend: Refund APPROVED (or webhook / 15-minute poll)
-        Backend->>Database: Update refunds=APPROVED, payments=PARTIAL_REFUND|REFUNDED
-        Backend->>Database: Insert negative earnings (type=REFUND_SHARE, -85% of refund_minor)
-        Backend->>Database: Insert superadmin_logs (REFUND_ISSUED)
-        Backend->>PushService: Notify Customer (REFUND_ISSUED) & Driver / Org Admin (TICKET_UPDATED)
-    end
-
-    %% =========================================================
-    %% 4. IDEMPOTENT WOMPI WEBHOOK & 15-MIN UNKNOWN RECONCILIATION
-    %% =========================================================
-    rect rgb(255, 238, 238)
-        Note over Wompi, Celery: 4. Wompi Webhook & Timeout Safety (Never Retry a Charge Blindly)
-        Wompi->>Backend: POST /webhooks/wompi (event payload + signature)
-        Backend->>Backend: Verify Wompi event signature
-        Backend->>Database: Forward-only state update (safe to deliver twice)
-        Note right of Database: Transaction approved/declined/voided -> payments<br/>Payment link paid -> PAID_BY_LINK or dues_payments=PAID<br/>Payout result -> payouts=PAID or FAILED
-        Backend-->>Wompi: 200 OK
-
-        Celery->>Database: Every 15 min: find payments & refunds with status = UNKNOWN
-        Celery->>Wompi: Query Wompi API by reference
-        Wompi-->>Celery: Authoritative transaction/refund status
-        Celery->>Database: Move status forward (idempotent)
+        Note over Superadmin, Database: 4. Supervised Manual Refunds (financial_adjustments — No Auto Refunds in Phase 1)
+        Superadmin->>Backend: POST /superadmin/finance/transactions/{id}/disputes {reason, ticket_id?, image_keys?}
+        Superadmin->>Backend: POST /superadmin/finance/adjustments {action: REQUEST, type: REFUND|CASH_REFUND|TOLL_CREDIT|FINAL_SETTLEMENT, mode, amount_minor}
+        Backend->>Database: Lock original target, verify remaining limit & reserve amount (status=REQUESTED)
+        Superadmin->>Backend: POST /superadmin/finance/adjustments {action: UPDATE, adjustment_id, status: PROCESSING}
+        Note right of Superadmin: Processes return manually via original verified channel outside app
+        Superadmin->>Backend: POST /superadmin/finance/adjustments {action: UPDATE, status: VERIFIED, external_ref, proof_key (CLEAN), commission_reversal_minor?, iva_reversal_minor?, payee_reduction_minor?}
+        Backend->>Database: Post outgoing movement once (original receipt unchanged) + superadmin_logs (ADJUSTMENT_RECORDED)
+        opt Manual Status Lookup Only
+            Superadmin->>Backend: POST /superadmin/booking-payments/{id}/reconcile (202 — lookup only, never resubmits)
+        end
     end

@@ -1,97 +1,76 @@
 sequenceDiagram
     autonumber
-    title Inredi Phase 1 — Guests & Teen (14–17) Family Link + Ride Approval Flow
+    title Inredi Phase 1 — Family Members, Consent, Trip Sharing & Disabled Teen Flow
 
-    actor Adult as Adult Customer (18+)
-    actor Teen as Teen (14–17)
-    actor Guest as Guest
-    actor Superadmin as Superadmin
+    actor Booker as Adult Customer (18+)
+    actor FamilyMember as Family Member (Adult / Older Adult)
+    actor Viewer as Shared-Link Viewer
     participant Backend as FastAPI Backend (/api/v1)
-    participant Database as PostgreSQL
-    participant Twilio as Twilio (SMS)
-    participant PushService as Push Notifications (FCM / APNs)
-    participant Wompi as Wompi Gateway
-    participant Celery as Celery Beat (Daily)
+    participant Database as PostgreSQL 16
+    participant Redis as Redis 7
+    participant PublicPage as Public Live-Map Page (/t/{token})
 
     %% =========================================================
-    %% 1. SAVED GUESTS & GUEST BOOKING
+    %% 1. SAVED FAMILY MEMBERS & CONSENT (NO ACCOUNT, NO SMS)
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over Adult, Twilio: 1. Saved Guests & Booking for Someone Else
-        Adult->>Backend: POST /guests {name, phone} (manual or phone contacts)
-        Backend->>Database: Upsert customer_guests (unique customer_id + phone)
-        Backend-->>Adult: 200 OK {guest_id}
-        Adult->>Backend: POST /bookings {quote_token, rider_type: GUEST, customer_guest_id, payment_method}
-        Backend->>Database: Check unique index live_guest (one live booking per guest)
-        Backend->>Database: payer_customer_id = adult customer_id
-        Note over Adult, Guest: After driver accepts offer (ASSIGNED):
-        Backend->>Twilio: SMS to Guest ONLY: driver name, plate & 4-digit PIN
-        Note right of Guest: Guest has no app access —<br/>Adult pays and rates the trip
+        Note over Booker, Database: 1. Save Family Member With Explicit Consent (No Account Created)
+        Booker->>Backend: POST /rider/family-members {name, phone, passenger_type: ADULT|OLDER_ADULT, consent_confirmed: true}
+        alt passenger_type == TEEN
+            Backend-->>Booker: 422 TEEN_DISABLED (Unaccompanied teen rides disabled in Phase 1)
+        else consent_confirmed missing / false
+            Backend-->>Booker: 422 PASSENGER_CONSENT_REQUIRED
+        else Valid Adult or Older Adult (60+)
+            Backend->>Database: Upsert customer_family_members (unique customer_id + phone) & stamp consent_confirmed_at
+            Backend-->>Booker: 200 OK {id, name, phone, passenger_type}
+        end
+
+        opt Edit Name, Phone or Type
+            Booker->>Backend: PATCH /rider/family-members/{id} {..., consent_confirmed: true}
+            Backend->>Database: Renew consent_confirmed_at (invalidated if identity changes)
+        end
     end
 
     %% =========================================================
-    %% 2. TEEN FAMILY LINK INVITATION & APPROVAL
+    %% 2. BOOKING FOR A FAMILY MEMBER (OLDER ADULT RATING FILTER)
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over Adult, Superadmin: 2. Teen (14–17) Family Link Creation & Verification
-        Adult->>Backend: POST /uploads (GUARDIAN_ID, TEEN_ID, CIVIL_REGISTRY)
-        Adult->>Backend: POST /family {teen_name, teen_phone, documents[]}
-        Backend->>Database: Insert family_members (status=INVITED, invite_expires_at=+48 hours)
-        Backend->>Database: Insert documents (linked to family_member_id)
-        Backend->>PushService: Notify Teen (FAMILY_INVITE) + SMS invite
-        Teen->>Backend: POST /auth/otp + /auth/otp/verify (using teen_phone)
-        Teen->>Backend: POST /family/{id}/accept {birth_date, consents}
-        Backend->>Database: Verify age 14-17 & invite not expired
-        Backend->>Database: Set teen_customer_id, status=PENDING
-        Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
-        Superadmin->>Backend: GET /family?status=PENDING
-        Superadmin->>Backend: PATCH /family/{id} {status: APPROVED|ON_HOLD|REJECTED, review_note}
-        Backend->>Database: Update family_members + superadmin_logs (REVIEW_DECISION)
-        Backend->>PushService: Notify Adult & Teen (FAMILY_REVIEWED)
+        Note over Booker, Redis: 2. Booking for a Family Member (No Teen Approval Step in Phase 1)
+        Booker->>Backend: POST /rider/quotes {pickup, dropoff, filters?}
+        Backend-->>Booker: Fixed base fares, allowed methods, toll notice & 5-minute quote_token
+        Booker->>Backend: POST /rider/bookings {quote_token, rider: FAMILY_MEMBER, customer_family_member_id, payment_method}
+        Backend->>Database: Re-verify ownership & current consent_confirmed_at
+        Backend->>Database: Check unique index live_family (1 live booking per family member)
+        Backend->>Database: Copy passenger_name, passenger_phone & passenger_type -> SEARCHING
+        Note right of Database: OLDER_ADULT filter automatically requires driver rating >= 4.0<br/>(new drivers with fewer than 5 ratings pass).<br/>Inredi sends NO SMS to the family member.
     end
 
     %% =========================================================
-    %% 3. TEEN RIDE BOOKING & 3-MIN GUARDIAN APPROVAL
+    %% 3. SHARE TRIP LIVE-MAP LINK (REPLACES GUEST SMS)
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over Teen, Wompi: 3. Teen Ride Booking (Adult's Card Only, 3-Min Approval)
-        Teen->>Backend: POST /quotes {pickup, dropoff}
-        Backend-->>Teen: Fixed fares + quote_token (5 min)
-        Teen->>Backend: POST /bookings {quote_token, rider_type: TEEN, teen_customer_id}
-        Note right of Backend: Can also be booked by Adult selecting "My teen"
-        Backend->>Database: Verify family_members.status == APPROVED
-        Backend->>Database: Verify unique index live_teen & adult has no UNPAID fare
-        Backend->>Database: Insert bookings (status=PENDING_APPROVAL,<br/>payer_customer_id=adult, guardian_approval_expires_at=+3 min)
-        Backend->>PushService: Notify Adult (GUARDIAN_APPROVAL_REQUEST)
-        Backend->>Twilio: SMS Adult with route, fare & approval prompt
-        Backend-->>Teen: 201 Created (3-minute countdown waiting screen)
+        Note over Booker, PublicPage: 3. Share Trip Link (/t/{token}) — Active Until 1 Hour After Trip Ends
+        Backend->>Database: On first driver assignment: generate unique tracking_token & 4-digit PIN
+        Booker->>Backend: GET /rider/bookings/{id}
+        Backend-->>Booker: {pin, driver (name, rating, photo or null), vehicle, share: {url, text}}
+        Note right of Booker: share.text includes driver, vehicle, plate & /t/{token}.<br/>PIN is included ONLY when rider == FAMILY_MEMBER.<br/>App auto-opens share menu for family rides (reminds if driver changes).
+        Booker->>FamilyMember: Shares message via WhatsApp / SMS / Email (outside Inredi)
 
-        alt Adult Approves Within 3 Minutes
-            Adult->>Backend: POST /bookings/{id}/approval {approve: true, payment_source_id}
-            Backend->>Database: guardian_approval_status=APPROVED, status=PAYMENT_PENDING
-            Backend->>Wompi: Place card hold on Adult's saved card
-            Wompi-->>Backend: Hold AUTHORIZED
-            Backend->>Database: booking.status = SEARCHING
-            Note over Adult, Teen: During lifecycle, Adult receives WebSocket booking.changed<br/>and Push Notification TEEN_TRIP_UPDATE at ASSIGNED, IN_PROGRESS, and END
-        else Adult Declines
-            Adult->>Backend: POST /bookings/{id}/approval {approve: false}
-            Backend->>Database: guardian_approval_status=DECLINED, status=DECLINED, cancelled_by=GUARDIAN
-            Backend-->>Teen: WebSocket booking.changed (DECLINED)
-        else 3-Minute Timer Expires
-            Celery->>Database: guardian_approval_status=EXPIRED, status=EXPIRED, cancelled_by=SYSTEM
-            Celery-->>Teen: WebSocket booking.changed (EXPIRED)
+        loop Live-Map Page Polls Every 5 Seconds
+            Viewer->>PublicPage: Open https://host/t/{token}
+            PublicPage->>Backend: GET /t/{token} (Public, no sign-in)
+            Backend->>Redis: Read current driver position (while live)
+            Backend-->>PublicPage: Driver name, photo (active approved selfie or null), brand, plate, position, status
+            Note right of Backend: NO PIN is ever returned by /t/{token}.<br/>After trip ends: shows ended status only (no location) —<br/>link expires 1 hour after ended_at.
         end
     end
 
     %% =========================================================
-    %% 4. REVOKING LINK & TURNING 18
+    %% 4. RATINGS ON FAMILY RIDES
     %% =========================================================
     rect rgb(255, 238, 238)
-        Note over Adult, Celery: 4. Ending a Family Link (Manual or Teen Turns 18)
-        opt Adult Revokes Link
-            Adult->>Backend: DELETE /family/{id}
-            Backend->>Database: Set family_members.is_active = false
-        end
-        Celery->>Database: Daily job checks customers where type=TEEN & age >= 18
-        Celery->>Database: Promote customers.type = ADULT & set family_members.is_active = false
+        Note over Booker, Database: 4. Rating Behavior on Family Rides
+        Booker->>Backend: POST /rider/bookings/{id}/rating {stars, feedback_tags?, comment?}
+        Backend->>Database: Updates final driver rating_avg (counts once per ride)
+        Note right of Database: Driver's rating of a family ride stays on that booking<br/>and does NOT change the booker's customer average.
     end

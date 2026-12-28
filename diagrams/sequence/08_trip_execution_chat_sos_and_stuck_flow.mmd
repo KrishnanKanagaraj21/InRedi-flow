@@ -1,128 +1,108 @@
 sequenceDiagram
     autonumber
-    title Inredi Phase 1 — Trip Execution, PIN, Chat, SOS, Stuck Monitor & Ratings
+    title Inredi Phase 1 — Trip Execution, Tolls, Route Recording, SOS, Stuck Monitor & Ratings
 
     actor Driver as Driver
-    actor Customer as Customer / Adult
+    actor Customer as Customer (Booker)
     actor Superadmin as Superadmin
     participant Backend as FastAPI Backend (/api/v1)
-    participant WebSocket as WebSocket Service
-    participant Database as PostgreSQL
-    participant Celery as Celery (5-minute Stuck Monitor)
-    participant Twilio as Twilio (SMS)
-    participant PushService as Push Notifications (FCM / APNs)
+    participant WebSocket as WebSocket Service (/ws)
+    participant Database as PostgreSQL 16
+    participant CeleryDispatch as Celery Dispatch Worker
+    participant CeleryBeat as Celery (5-min Stuck Trips)
+    participant Onurix as Onurix SMS (+57)
+    participant Email as SMTP Email
+    participant PushService as Push Notifications (FCM)
 
     %% =========================================================
-    %% 1. ARRIVAL & 5-MINUTE NO-SHOW WINDOW
+    %% 1. ARRIVAL, NO-SHOW & 4-DIGIT PIN
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over Driver, PushService: 1. Driver Arrival & 5-Minute No-Show Timer
-        Driver->>Backend: POST /bookings/{id}/status {status: "ARRIVED"}
-        Backend->>Database: Verify driver within 150 m of pickup & GPS accuracy <= 50m
-        Backend->>Database: Set status=ARRIVED, arrived_at=now()
+        Note over Driver, PushService: 1. Arrival (<= 150 m, Accuracy <= 50 m), 5-Min No-Show & PIN
+        Driver->>Backend: POST /driver/bookings/{id}/status {status: "ARRIVED"}
+        Backend->>Database: Verify distance <= 150 m & accuracy <= 50 m + booking_events (ARRIVED)
         WebSocket-->>Customer: booking.changed (ARRIVED)
-        Backend->>PushService: Notify Customer (DRIVER_ARRIVED) — "Share 4-digit PIN"
+        PushService-->>Customer: DRIVER_ARRIVED ("Share 4-digit PIN")
 
-        opt No Rider After 5 Minutes
-            Driver->>Backend: POST /bookings/{id}/status {status: "NO_SHOW"}
-            Backend->>Database: Verify now() >= arrived_at + 5 min
-            Backend->>Database: Set status=NO_SHOW, final_fare_minor=0, ended_at=now()
-            Note right of Backend: Card hold voided — no rider penalty in Phase 1
-            WebSocket-->>Customer: booking.changed (NO_SHOW)
-        end
-    end
-
-    %% =========================================================
-    %% 2. 4-DIGIT PIN VERIFICATION & TRIP START
-    %% =========================================================
-    rect rgb(235, 255, 240)
-        Note over Driver, Customer: 2. Pickup PIN Check (5 Wrong Tries -> 1-Minute Lock)
-        Driver->>Backend: POST /bookings/{id}/status {status: "IN_PROGRESS", pin: "1234"}
-        Backend->>Database: Check pin_locked_until <= now()
-        alt Locked
-            Backend-->>Driver: 429 / 403 PIN_LOCKED
-        else Wrong PIN
-            Backend->>Database: Increment pin_attempts (if 5 -> pin_locked_until = +1 min)
-            Backend-->>Driver: 422 PIN_INVALID
-        else Valid PIN
-            Backend->>Database: Set status=IN_PROGRESS, started_at=now()
+        alt No Passenger After 5 min
+            Driver->>Backend: POST /driver/bookings/{id}/status {status: "NO_SHOW"} (Idempotency-Key)
+            Backend->>Database: status=NO_SHOW, final_fare_minor=0, total_minor=0 (no penalty in Phase 1)
+        else Passenger Gives 4-Digit PIN
+            Driver->>Backend: POST /driver/bookings/{id}/status {status: "IN_PROGRESS", pin: "4821"}
+            Backend->>Database: Verify PIN (5 wrong tries -> 1-minute lock, PIN_LOCKED)
+            Backend->>Database: status=IN_PROGRESS, started_at=now() + booking_events (STARTED)
             WebSocket-->>Customer: booking.changed (IN_PROGRESS)
-            opt rider_type == TEEN
-                Backend->>PushService: Notify Adult (TEEN_TRIP_UPDATE — trip started)
-            end
         end
     end
 
     %% =========================================================
-    %% 3. LIVE TRIP, CHAT, SOS & STUCK TRIP CHECK
+    %% 2. LIVE TRACKING, TOLL RECEIPTS, CHAT, SOS & STUCK MONITOR
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over Driver, Superadmin: 3. Active Trip: Live GPS, Chat, SOS & Stuck Trip Monitor
-        par Live GPS (Every 4 Seconds)
-            Driver->>WebSocket: driver.location {lat, lng, accuracy_m, booking_id}
-            WebSocket->>Database: Update last_location, last_location_at, actual_distance_m
-            WebSocket-->>Customer: booking.location (to rider & teen's adult)
-        and Trip Chat (Active Assignment -> Trip End)
-            Customer->>Backend: POST /bookings/{id}/messages {body} (max 500 characters)
-            Backend->>Database: Insert messages (sender_type=CUSTOMER, sent_at)
+        Note over Driver, Superadmin: 2. Active Trip: 15s Route Points, Actual Tolls, Chat, SOS & Stuck Check
+        par Live GPS & 90-Day Route History
+            Driver->>WebSocket: driver.location (every 4 sec)
+            WebSocket->>Database: Save booking_location_points every 15 sec (kept 90 days)
+            WebSocket-->>Customer: booking.location
+        and Add Actual Toll While Parked (POST /driver/bookings/{id}/tolls)
+            Driver->>Backend: POST /driver/bookings/{id}/tolls {amount_minor, receipt_file_key (CLEAN), lat?, lng?} (Idempotency-Key)
+            Backend->>Database: Lock booking, verify owner & checksum uniqueness (409 ALREADY_RECORDED)<br/>ACTUAL during trip -> ELIGIBLE | INCLUDED -> RECORDED | NONE/suspicious/late -> EXCEPTION + TOLL_REVIEW ticket
+            Backend->>Database: Update provisional_total_minor + booking_events (TOLL_RECEIPT_SAVED)
+            WebSocket-->>Customer: booking.changed (provisional total + redacted receipt link)
+            PushService-->>Customer: TOLL_UPDATED (booker can dispute via TOLL_REVIEW ticket)
+        and Per-Driver Trip Chat
+            Customer->>Backend: POST /rider/bookings/{id}/messages {body} (Idempotency-Key, max 500 chars)
+            Backend->>Database: Insert booking_messages (scoped by booking_id + driver_id)
             WebSocket-->>Driver: message.created
-            Driver->>Backend: POST /bookings/{id}/messages {body}
-            Backend->>Database: Insert messages (sender_type=DRIVER, sent_at)
-            WebSocket-->>Customer: message.created
-        and SOS Emergency Button
-            Customer->>Backend: POST /sos {booking_id, lat?, lng?} (D can also raise)
-            Backend->>Database: Insert sos_cases (status=OPEN) FIRST
-            WebSocket-->>Superadmin: sos.changed (OPEN — portal plays live sound alert)
-            Backend->>Twilio: Alert customer emergency_contacts (max 5)
+        and SOS Alert (Customer or Driver)
+            Customer->>Backend: POST /rider/sos-alerts {booking_id, lat?, lng?} (Idempotency-Key)
+            Backend->>Database: Insert sos_alerts (OPEN) + outbox SOS_ALERT (same transaction)
+            CeleryDispatch-->>WebSocket: Publish sos.changed (live sound alert on Superadmin portal)
+            CeleryDispatch->>Email: Independently queue Superadmin email alert
+            opt Customer SOS Only (No SMS for Driver SOS)
+                CeleryDispatch->>Onurix: Send emergency SMS to up to 5 saved emergency contacts
+            end
             Note right of Customer: Device app also dials Colombia emergency 123
-            Superadmin->>Backend: PATCH /sos/{id} {status: ACKNOWLEDGED}
-            Superadmin->>Backend: PATCH /sos/{id} {status: RESOLVED, resolution_note}
-            Backend->>Database: Update sos_cases + superadmin_logs (SOS_ACKNOWLEDGED)
+            Superadmin->>Backend: PATCH /superadmin/sos-alerts/{id} {status: ACKNOWLEDGED | RESOLVED, resolution_note}
         and Stuck Trip Monitor (Every 5 Minutes)
-            Celery->>Database: Find IN_PROGRESS where elapsed > 3x planned + 60 min<br/>OR now() - last_location_at > 30 min
-            Celery->>Database: Set checkin_prompted_at = now()
-            Celery->>PushService: Prompt Driver: "Did your trip end?"
-            alt Driver Still on Trip
-                Driver->>Backend: POST /bookings/{id}/status {status: "IN_PROGRESS"}
-                Backend->>Database: Acknowledge check-in (continues trip)
-            else Superadmin Closes Stuck Trip
-                Superadmin->>Backend: POST /bookings/{id}/status {status: "COMPLETED", reason}
-                Backend->>Database: Set status=COMPLETED, closed_by_admin_id, locked fare<br/>+ superadmin_logs (TRIP_CLOSED)
+            CeleryBeat->>Database: Find IN_PROGRESS > 3x planned + 60 min OR > 30 min without GPS
+            CeleryBeat->>PushService: Prompt Driver: "Did your trip end?"
+            alt Still on Trip
+                Driver->>Backend: POST /driver/bookings/{id}/status {status: "IN_PROGRESS", checkin: true}
+            else Superadmin Force-Closes Stuck Trip
+                Superadmin->>Backend: POST /superadmin/bookings/{id}/close {reason, cash?, preview?, end_token?}
             end
         end
     end
 
     %% =========================================================
-    %% 4. TRIP END MODES & TWO-WAY RATINGS
+    %% 3. PREVIEW & COMMIT END TRIP + TWO-WAY RATINGS
     %% =========================================================
-    rect rgb(255, 238, 238)
-        Note over Driver, Customer: 4. Trip Completion, Early End & 7-Day Ratings
-        Driver->>Backend: POST /bookings/{id}/status {COMPLETED | ENDED_EARLY, early_end_reason?, cash?}
+    rect rgb(235, 255, 240)
+        Note over Driver, Customer: 3. End-Trip Preview & Freeze (end_token) + 7-Day Ratings
+        opt ACTUAL Tolls or Rider-Requested Early Stop (Two-Step Preview & Commit)
+            Driver->>Backend: POST /driver/bookings/{id}/status {COMPLETED|ENDED_EARLY, preview: true}
+            Backend-->>Driver: {final_fare_minor, tolls_total_minor, total_minor, toll_ids[], end_token (5 min)}
+            Note right of Driver: Reject stale/changed preview with 409 TOLL_PREVIEW_CHANGED
+        end
+
+        Driver->>Backend: POST /driver/bookings/{id}/status {COMPLETED|ENDED_EARLY, end_token?, early_end_reason?, cash?} (Idempotency-Key)
         alt Normal End (COMPLETED)
-            Backend->>Database: final_fare_minor = quoted_fare_minor (locked)
+            Backend->>Database: Lock booking, freeze final_fare_minor = quoted_fare_minor,<br/>freeze ELIGIBLE tolls -> SETTLED (tolls_total_minor), total_minor = base + tolls
         else Early End — Rider Request (ENDED_EARLY, RIDER_REQUEST)
-            Backend->>Backend: Re-price using actual_distance_m & scaled duration,<br/>same constants & surcharges, capped at quoted_fare_minor
-            Backend->>Database: Save final_fare_minor
+            Backend->>Database: Re-price on actual_distance_m (capped at quote, NO tolls).<br/>Incomplete route -> settlement_status=REVIEW + FARE_REVIEW ticket (no collection)
         else Early End — Safety Stop (ENDED_EARLY, SAFETY)
-            Backend->>Database: final_fare_minor = 0
-            Backend->>Database: Auto-create support_tickets (raised_by=SYSTEM, category=SAFETY_REVIEW)
+            Backend->>Database: total_minor = 0 + auto-open SAFETY_REVIEW ticket
         end
-        Backend->>Database: Compute commission_minor (15%) & commission_iva_minor (19% inside 15%)<br/>Insert driver_logs (TRIP_ENDED)
-        opt off_duty_requested == true
-            Backend->>Database: Apply is_on_duty = false now that trip ended
-        end
-        WebSocket-->>Customer: booking.changed (receipt + fare breakdown)
-        Backend->>PushService: Notify Customer (TRIP_ENDED, RATING_REQUEST) & D (RATING_REQUEST)
-        opt rider_type == TEEN
-            Backend->>PushService: Notify Adult (TEEN_TRIP_UPDATE — trip ended)
-        end
-        Note right of Backend: Trip completion NEVER waits for card capture!
+        Backend->>Database: Save 15% commission_minor (base fare only, NOT tolls) & commission_iva_minor<br/>+ outbox CHARGE_PAYMENT (if digital) + apply off_duty_requested if set
+        WebSocket-->>Customer: booking.changed (frozen receipt breakdown)
+        PushService-->>Customer: TRIP_ENDED & RATING_REQUEST
 
         par Two-Way Ratings (Within 7 Days)
-            Customer->>Backend: POST /bookings/{id}/ratings {stars: 1..5, comment?}
-            Backend->>Database: Insert ratings (unique booking_id + type) & refresh driver rating_avg
-        and Driver Rates Customer
-            Driver->>Backend: POST /bookings/{id}/ratings {stars: 1..5, comment?}
-            Backend->>Database: Insert ratings & refresh customer rating_avg (shown once count >= 5)
+            Customer->>Backend: POST /rider/bookings/{id}/rating {stars: 1..5, feedback_tags[]?, comment?}
+            Note right of Database: 7 allowed tag codes, comment <= 300 chars (independent of tags).<br/>Counts once toward final driver average.
+        and Driver Rates Customer (Optional)
+            Driver->>Backend: POST /driver/bookings/{id}/rating {stars: 1..5, comment?}
+            Note right of Database: Family rides stay on booking (do not change booker average).
         end
     end

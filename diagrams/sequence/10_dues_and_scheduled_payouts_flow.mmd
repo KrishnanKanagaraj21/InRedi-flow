@@ -1,102 +1,112 @@
 sequenceDiagram
     autonumber
-    title Inredi Phase 1 — Cash Dues Collection & Scheduled Weekly / Monthly Payouts
+    title Inredi Phase 1 — In-App Dues Collection & Scheduled Payouts (Bank / Nequi)
 
     actor Driver as Direct Driver
-    actor OrgAdmin as Organization Admin (Fleet Company)
+    actor OrgAdmin as Organization Admin
     actor Superadmin as Superadmin
     participant Backend as FastAPI Backend (/api/v1)
-    participant Celery as Celery Worker / Beat
-    participant Database as PostgreSQL
-    participant Redis as Redis (GEO)
-    participant WebSocket as WebSocket Service
-    participant Wompi as Wompi Gateway
-    participant PushService as Push Notifications (FCM / APNs)
+    participant Celery as Celery Worker & Beat
+    participant Database as PostgreSQL 16
+    participant Redis as Redis 7 (Geospatial)
+    participant WebSocket as WebSocket Service (/ws)
+    participant Wompi as Wompi (Dev Mock Until Cutover)
+    participant PushService as Push Notifications (FCM)
+    participant Email as SMTP Email
 
     %% =========================================================
-    %% 1. HOURLY DUES MONITORING & DUTY BLOCK
+    %% 1. HOURLY DUES CHECK, 7-DAY DEADLINE & COP 100,000 CAP
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over Celery, Driver: 1. Hourly Dues Job — 7-Day Links & Duty Blocking
-        Celery->>Database: Scan OPEN dues for direct drivers & organizations
-        Note right of Database: Duty block triggers when:<br/>1. Dues link unpaid after 7 days, OR<br/>2. Open dues > COP 100,000 (organization: x active drivers)
+        Note over Celery, Email: 1. Hourly Dues Job — First-Notice Deadline & Duty Blocks
+        Celery->>Database: dues (Hourly): compute uncovered dues across all cycles (oldest first)
+        Note right of Database: Formula: offset = min(E, D), payable = D - offset, net = E - offset.<br/>Unreserved earnings & open dues matched oldest first.
 
-        opt No OPEN Link Exists Yet
-            Celery->>Wompi: Create 7-day Wompi payment link for open dues
-            Wompi-->>Celery: {wompi_link_ref, link_url}
-            Celery->>Database: Insert dues_payments (method=LINK, status=OPEN, expires_at=+7 days)
-            Note right of Database: Unique index open_dues_link ensures 1 OPEN link
-            Celery->>PushService: Notify Driver / OA (DUES_LINK)
+        opt First Uncovered Balance After Settlement
+            Celery->>Database: Stamp first_notified_at & due_at = +7 days (immutable across retries)
+            Celery->>PushService: Notify Direct Driver (DUES_NOTICE)
+            Celery->>Email: Email Organization Admin (DUES_NOTICE)
         end
 
-        opt Overdue (> 7 days) or Over Cap (> COP 100,000)
-            Celery->>Database: Set drivers.is_on_duty = false (all fleet drivers for organization)
-            Celery->>Redis: Remove affected driver(s) from GEO index
+        opt Overdue (> 7 Days Since first_notified_at) OR Over Cap (> COP 100,000, Organization x Active Drivers)
+            Celery->>Database: End duty for affected driver(s) (never interrupts an active trip)
+            Celery->>Redis: Remove driver(s) from Geospatial index
             WebSocket-->>Driver: driver.duty.changed {on_duty: false, reason: "DUES_BLOCK"}
-            Celery->>PushService: Notify Driver / OA (DUES_BLOCKED)
+            Celery->>PushService: Notify Driver (DUES_BLOCKED)
         end
     end
 
     %% =========================================================
-    %% 2. PAYING DUES (PAYMENT LINK OR MANUAL BANK TRANSFER)
+    %% 2. IN-APP PAY DUES (ONE-TIME CARD TOKEN OR NEQUI — NO LINKS)
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over Driver, Wompi: 2. Paying Open Dues (Clears Duty Block)
-        alt Self-Service Payment Link (Direct Driver or Org Admin)
-            Driver->>Backend: POST /dues-payments (returns active link URL)
-            Driver->>Wompi: Pays via card, PSE, Nequi or cash agent
-            Wompi->>Backend: POST /webhooks/wompi (payment link paid)
-            Backend->>Database: dues_payments.status=PAID, paid_at=now()<br/>Linked dues.status = PAID
-        else Manual Bank Transfer (Recorded by Superadmin)
-            Superadmin->>Backend: POST /dues-payments {driver_id|organization_id, amount_minor, bank_reference}
-            Backend->>Database: Insert dues_payments (method=BANK_TRANSFER, status=PAID, recorded_by=Superadmin)<br/>Mark matching dues = PAID + superadmin_logs (DUES_RECORDED)
+        Note over Driver, Wompi: 2. In-App Pay Dues (Exact Uncovered Amount Only)
+        Driver->>Backend: GET /driver/earnings (or OrgAdmin GET /organization/earnings)
+        Backend-->>Driver: {eligible_minor, open_dues_minor, offset_minor, payable_minor, carry_minor, transfer_minor}
+
+        Driver->>Backend: POST /driver/dues/payments {amount_minor, method: CARD|NEQUI, acceptance_token, accept_personal_auth, card_token?|phone_number?} (Idempotency-Key)
+        Note right of Backend: OrgAdmin calls POST /organization/dues/payments.<br/>Reject changed amount (409 DUES_CHANGED) or competing attempt (409 DUES_PENDING).<br/>Never debits a payout account automatically.
+        Backend->>Database: Lock payee then dues -> insert commission_due_payments (CREATED)<br/>+ reserve commission_due_settlements (RESERVED) + outbox CHARGE_DUES
+        Backend-->>Driver: 202 Accepted {payment_id, reference, status, next_action: APPROVE_IN_NEQUI|WAIT}
+
+        Celery->>Database: Mark SENT -> call Wompi with one-time card token or Nequi request
+        Wompi->>Backend: POST /webhooks/wompi (transaction.updated, dues reference)
+        Celery->>Database: Verify signature, amount & COP currency
+        alt APPROVED
+            Celery->>Database: commission_due_payments=PAID, settlements=SETTLED, update settled_minor -> PAID<br/>Re-evaluate duty blockers
+            Celery->>PushService: DUES_PAYMENT_RESULT (PAID)
+        else Definitive FAILED
+            Celery->>Database: Release only this attempt's RESERVED settlements
+            Celery->>PushService: DUES_PAYMENT_RESULT (FAILED)
+        else Timeout / Unknown
+            Celery->>Database: Keep settlements RESERVED until reconcile_wompi (every 5 min) resolves
         end
-        Note right of Driver: Driver can now go On Duty again
     end
 
     %% =========================================================
-    %% 3. SCHEDULED PAYOUTS (WEEKLY & MONTHLY)
+    %% 3. PAYOUT ACCOUNT CHANGE HOLD (48 HOURS + APPROVAL)
+    %% =========================================================
+    rect rgb(245, 238, 255)
+        Note over Driver, Database: 3. Payout Account Change & 48-Hour Activation Job
+        Driver->>Backend: PATCH /driver/me {payout_account: BANK|NEQUI} (OrgAdmin: BANK only)
+        Backend->>Database: Insert new payout_accounts row (PENDING) & set hold_started_at<br/>(All unsent transfers wait until approved AND 48 hours after creation)
+        Superadmin->>Backend: PATCH /superadmin/drivers/{id} (or /organizations/{id}) {payout_account: APPROVED|REJECTED}
+        Celery->>Database: activate_accounts (Hourly): activate approved account 48 hours after created_at
+    end
+
+    %% =========================================================
+    %% 4. DAILY 09:00 PAYOUT RUN (WEEKLY DIRECT / MONTHLY ORG)
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over Celery, Wompi: 3. Scheduled Payout Run (America/Bogota)
-        Note over Celery, Database: Direct Drivers: Monday 09:00 (WEEKLY)<br/>Fleet Organizations: 1st Business Day 09:00 (MONTHLY)<br/>Deactivated organizations still receive payouts for earned money
+        Note over Celery, Wompi: 4. payouts_daily (09:00 America/Bogota — Holidays Not Checked)
+        Note right of Celery: 1. Retry WAITING_FUNDS payouts oldest first<br/>2. Mondays: Direct Drivers (WEEKLY — bank or Nequi)<br/>3. First weekday (Mon-Fri) of month: Organizations (MONTHLY — bank only)
 
-        Celery->>Database: Mark earnings AVAILABLE where available_at <= now() (capture + 48 hours)
-        Celery->>Database: Group AVAILABLE earnings & OPEN dues per payee
-        Celery->>Database: Check payout account: bank_status == APPROVED & bank_updated_at + 48 hours <= now()
-
-        alt Missing or Unverified Payout Account
-            Celery->>Database: Hold earnings ("En espera: agrega tu cuenta")
-            Celery->>PushService: Notify Driver (PAYOUT_WAITING_ACCOUNT)
-        else Bank Change Within Last 48 hours
-            Celery->>Database: Wait until 48 hours hold clears (next scheduled run)
-        else Account Eligible — Calculate Net
-            Celery->>Celery: net = sum(AVAILABLE earnings) - sum(OPEN dues)
-            Note right of Celery: Example: Card 30,000 (+25,500) - Cash 20,000 (-3,000) = Transfer 22,500
-
-            alt net >= COP 20,000 (or deletion_requested_at set)
-                Celery->>Wompi: Check Inredi Wompi balance
-                alt Insufficient Wompi Balance
-                    Celery->>Database: Insert payouts (status=WAITING_FUNDS)
-                    Celery->>PushService: Alert Superadmin (Dashboard + retry next day)
-                else Sufficient Funds
-                    Celery->>Database: Insert payouts (status=PENDING, split if > Wompi limit)<br/>Mark dues NETTED, link payout_id
-                    Celery->>Wompi: Submit Wompi third-party payout transfer
-                    Celery->>Database: payouts.status = SUBMITTED
-                    Wompi->>Backend: POST /webhooks/wompi (payout PAID | FAILED)
-                    alt Payout PAID
-                        Backend->>Database: payouts.status=PAID, paid_at=now(), earnings.status=PAID
-                        Backend->>PushService: Notify Driver / OA (PAYOUT_PAID)
-                    else Payout FAILED
-                        Backend->>Database: payouts.status=FAILED (alert Superadmin for review)
-                    end
+        Celery->>Database: Lock payee, collect all UNPAID unreserved earnings with available_at <= cutoff<br/>Match unreserved open dues oldest first (same formula as #62 / #88)
+        alt Missing Account, Pending Review or 48-Hour Hold
+            Celery->>PushService: WAITING_ACCOUNT (PAYOUT_WAITING_ACCOUNT)
+        else Positive Net < COP 20,000 (Not Final Deletion Settlement)
+            Celery->>Database: CARRIED_FORWARD — leave both sides unposted for next cycle
+        else Full Offset (Net == 0, Earnings Consumed)
+            Celery->>Database: Create PAID zero payout row (internal offset, no Wompi transfer)
+        else Positive Net >= COP 20,000 (or Final Settlement)
+            Celery->>Wompi: Check configured payout account balance
+            alt Insufficient Wompi Balance
+                Celery->>Database: Save payouts (WAITING_FUNDS) & alert Superadmin (retried daily 09:00)
+            else Sufficient Balance
+                Celery->>Database: Save payouts (PENDING, payout_no e.g. PO-311, split if > Wompi limit)<br/>Attach earnings & reserve matched dues
+                Celery->>Wompi: Submit third-party transfer (status=SUBMITTED)
+                Wompi->>Backend: POST /webhooks/wompi-payouts (individual transaction.updated)
+                alt Individual Transfer PAID
+                    Celery->>Database: payouts=PAID, earnings=PAID, settlements=SETTLED
+                    Celery->>PushService: PAYOUT_PAID (Email to Org Admin)
+                else Individual Transfer FAILED
+                    Celery->>Database: payouts=FAILED, release earnings & dues for retry / next run
+                    Celery->>Email: Alert Superadmin & Org Admin (or Push to Driver)
                 end
-            else 0 <= net < COP 20,000
-                Celery->>Database: Carry forward to next payout cycle
-            else net < 0 (Dues Exceed Earnings)
-                Celery->>Database: Net available earnings against dues (mark NETTED)
-                Celery->>Wompi: Create 7-day Wompi link for remaining open dues
-                Celery->>PushService: Notify Driver / OA (DUES_LINK)
             end
+        end
+
+        opt Superadmin Manual Retry (WAITING_FUNDS or FAILED)
+            Superadmin->>Backend: POST /superadmin/payouts/{id}/retry (Idempotency-Key)
         end
     end

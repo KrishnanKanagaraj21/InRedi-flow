@@ -1,137 +1,114 @@
 sequenceDiagram
     autonumber
-    title Inredi Phase 1 — Authentication, WebSocket Handshake, Uploads & Account Deletion
+    title Inredi Phase 1 — Authentication, Sessions, Uploads, WebSocket & Account Deletion
 
     actor User as Customer / Driver
     actor Admin as Organization Admin / Superadmin
     participant Backend as FastAPI Backend (/api/v1)
     participant WebSocket as WebSocket Service (/ws)
-    participant Redis as Redis
-    participant Database as PostgreSQL
-    participant Storage as Object Storage
-    participant Twilio as Twilio (SMS)
-    participant Celery as Celery Beat (Daily 03:00)
+    participant Redis as Redis 7
+    participant Database as PostgreSQL 16
+    participant Storage as AWS S3 (Quarantine & Clean)
+    participant Onurix as Onurix SMS (+57)
+    participant Email as SMTP Email
+    participant Celery as Celery Worker & Beat
 
     %% =========================================================
-    %% 1. PHONE + SMS OTP SIGN-IN / SIGN-UP
+    %% 1. PHONE + ONURIX SMS OTP SIGN-IN / SIGN-UP
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over User, Twilio: 1. Customer & Driver Sign-In / Sign-Up (Phone + 6-digit SMS OTP)
-        User->>Backend: POST /auth/otp {phone, app: CUSTOMER|DRIVER, purpose: SIGN_IN}
-        Backend->>Redis: Check rate limit & store 6-digit OTP with TTL
-        Backend->>Twilio: Send SMS with 6-digit code
-        Twilio-->>User: SMS received
+        Note over User, Onurix: 1. Customer & Driver Sign-In / Sign-Up (Onurix 6-digit OTP)
+        User->>Backend: POST /auth/otp {phone (+57), app: CUSTOMER|DRIVER, purpose: SIGN_IN}
+        Backend->>Redis: Enforce 1 per min / 5 per hour limit & store 10-minute OTP
+        Backend->>Onurix: Send single transactional SMS code (no welcome SMS)
+        Onurix-->>User: SMS received
         Backend-->>User: 200 OK (code sent)
 
-        User->>Backend: POST /auth/otp/verify {phone, code, app}
-        Backend->>Redis: Verify & consume OTP
-        alt Invalid or Expired Code
-            Backend-->>User: 400 / 401 Invalid OTP
-        else Valid Code
-            Backend->>Database: Find user by phone (or create customer / find INVITED fleet driver)
-            Backend->>Database: Check is_active & is_deleted
-            Backend->>Database: Insert customer_logs / driver_logs (SIGNED_IN)
-            Backend-->>User: 200 OK {access_token (15 min), refresh_token (30 days), is_new}
-        end
+        User->>Backend: POST /auth/otp/verify {phone, app, code, device?, push_token?}
+        Backend->>Redis: Verify & consume OTP (5 wrong tries invalidate code)
+        Backend->>Database: Find or create user & create auth_sessions row
+        Note right of Database: Driver has 1 active session only (one_driver_session).<br/>Signing in on a new phone ends the old session<br/>and continues any live trip on the new phone.
+        Backend-->>User: 200 OK {access_token (15 min), refresh_token (30 days, hashed), is_new}
     end
 
     %% =========================================================
-    %% 2. PORTAL SIGN-IN & TOKEN REFRESH
+    %% 2. PORTAL SIGN-IN (WITH SUPERADMIN EMAIL CODE) & PASSWORD RESET
     %% =========================================================
     rect rgb(245, 238, 255)
-        Note over Admin, Database: 2. Organization & Superadmin Portal Sign-In (Email + Password)
-        Admin->>Backend: POST /auth/login {email, password}
-        Backend->>Database: Load admins row by email
-        Backend->>Backend: Verify bcrypt password_hash & is_active == true
-        Note right of Backend: ORG_ADMIN stays inactive until<br/>organization is APPROVED by Superadmin
-        alt Invalid Credentials or Inactive
-            Backend-->>Admin: 401 / 403 Unauthorized
-        else Valid
-            Backend->>Database: Update admins.last_login_at
-            Backend-->>Admin: 200 OK {access_token (15 min), refresh_token (30 days), role}
+        Note over Admin, Email: 2. Portal Sign-In, Superadmin 2-Step Code & First Sign-In
+        Admin->>Backend: POST /auth/login {email, password, code?}
+        Backend->>Database: Load admins row & verify bcrypt password_hash
+        Note right of Backend: 5 wrong passwords lock account for 15 min (429 TOO_MANY_ATTEMPTS)
+        alt Superadmin (Without Code)
+            Backend->>Redis: Store 6-digit email code (10 min TTL)
+            Backend->>Email: Send 6-digit sign-in code to Superadmin email
+            Backend-->>Admin: 200 OK {code_required: true}
+            Admin->>Backend: POST /auth/login {email, password, code}
+        else Organization Admin With Temporary Password
+            Backend-->>Admin: 200 OK {tokens, must_change_password: true}
+            Note right of Admin: All /organization endpoints return<br/>403 PASSWORD_CHANGE_REQUIRED until changed
+            Admin->>Backend: POST /organization/me/first-sign-in {new_password (>=12), accept_terms: true}
         end
+        Backend->>Database: Create auth_sessions row & update last_login_at
+        Backend-->>Admin: 200 OK {access_token (15 min), refresh_token (30 days), role}
 
-        User->>Backend: POST /auth/refresh {refresh_token}
-        Backend->>Database: Re-verify account is_active
-        Backend-->>User: 200 OK {new access_token, new refresh_token}
+        opt Forgot / Change Password (Portal Admins)
+            Admin->>Backend: POST /auth/password/code {email}
+            Backend->>Email: Send 6-digit code (10 min, max 1/min, 5/hour)
+            Admin->>Backend: POST /auth/password {email, code, new_password}
+            Backend->>Database: Update password_hash & end all other auth_sessions
+        end
     end
 
     %% =========================================================
-    %% 3. WEBSOCKET AUTHENTICATION HANDSHAKE
+    %% 3. ROTATING REFRESH, SIGN-OUT & WEBSOCKET HANDSHAKE
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over User, Redis: 3. Realtime WebSocket Authentication & Keep-Alive
-        User->>Backend: POST /realtime/ticket (Bearer access_token)
-        Backend->>Redis: Store single-use ticket (TTL 60 sec) mapped to actor
-        Backend-->>User: 200 OK {ticket}
-        User->>WebSocket: Connect wss://host/ws
-        User->>WebSocket: {event: "auth", data: {ticket}}
-        WebSocket->>Redis: Consume ticket atomically (single use)
+        Note over User, WebSocket: 3. Refresh Rotation, Sign-Out & WebSocket Handshake
+        User->>Backend: POST /auth/refresh {refresh_token}
+        Backend->>Database: Rotate refresh_token_hash (keep previous_token_hash until used once)
+        Note right of Database: Reuse of an already-rotated token ends the session (TOKEN_REUSED)
+        Backend-->>User: 200 OK {new access_token, new refresh_token}
+
+        User->>Backend: POST /auth/logout
+        Backend->>Database: End session (SIGNED_OUT) & clear push_token (drivers go Off Duty first)
+
+        User->>Backend: POST /realtime/ticket
+        Backend->>Redis: Store single-use ticket (60 sec TTL)
+        User->>WebSocket: Connect wss://host/ws & send {event: "auth", data: {ticket}}
+        WebSocket->>Redis: Consume ticket atomically
         WebSocket-->>User: {event: "ready", data: {heartbeat_s: 20}}
-        loop Every 20 seconds
-            User->>WebSocket: {event: "ping"}
-            WebSocket-->>User: {event: "pong"}
-        end
-        Note over User, WebSocket: On reconnect: app gets new ticket & re-reads<br/>state via GET /bookings/{id} or GET /me
     end
 
     %% =========================================================
-    %% 4. FILE UPLOAD PATTERN
+    %% 4. QUARANTINED S3 UPLOAD & SCAN PATTERN
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over User, Storage: 4. Document & Photo Upload Pattern
-        User->>Backend: POST /uploads {filename, content_type} (PDF/JPG/PNG, max 10 MB)
-        Backend-->>User: 200 OK {file_key, upload_url (signed)}
-        User->>Storage: PUT file directly to signed upload_url
-        Storage-->>User: 200 OK
-        User->>Backend: PATCH /me or POST /vehicles or POST /organizations with file_key
-        Backend->>Database: Persist file_key in documents (or photo_key)
-        Note right of Backend: Detail GET responses return<br/>5-minute signed view URLs
+        Note over User, Celery: 4. Direct S3 Upload, Quarantine Scan & Clean Attachment
+        User->>Backend: POST /uploads {purpose, owner_id?, content_type, size_bytes}
+        Backend->>Database: Insert upload_records (status=ISSUED, expires_at=+10 min)
+        Backend-->>User: 200 OK {file_key, upload_url, fields} (max 10 MB, PDF/JPG/PNG)
+        User->>Storage: Upload file directly to AWS S3
+        Celery->>Storage: scan_upload inspects real bytes, MIME, size & S3 object version
+        Celery->>Database: Mark upload_records CLEAN (or REJECTED)
+        User->>Backend: GET /uploads/status?file_key=...
+        Backend-->>User: {status: "CLEAN", expires_at}
+        Note right of Backend: Only CLEAN files matching actor, owner & purpose can attach.<br/>Detail GET responses return 5-minute signed view links.<br/>Unclaimed uploads purged after 24 hours.
     end
 
     %% =========================================================
-    %% 5. CHANGE PHONE & LOST PHONE
-    %% =========================================================
-    rect rgb(240, 248, 255)
-        Note over User, Twilio: 5. Phone Number Change & Lost Phone Recovery
-        alt User Has Old Phone (Self-Service)
-            User->>Backend: POST /auth/otp {new_phone, purpose: CHANGE_PHONE}
-            Backend->>Twilio: Send 6-digit SMS code to new_phone
-            User->>Backend: PATCH /me {phone: new_phone, otp_code}
-            Backend->>Redis: Verify OTP for new_phone
-            Backend->>Database: Update phone + log PROFILE_CHANGED
-            Backend-->>User: 200 OK
-        else User Lost Phone Number
-            User->>Backend: Raise support ticket (category: ACCOUNT)
-            Admin->>Backend: PATCH /customers/{id} or PATCH /drivers/{id} {phone: new_phone}
-            Backend->>Database: Update phone + insert superadmin_logs
-            Backend-->>User: Account accessible on new phone
-        end
-    end
-
-    %% =========================================================
-    %% 6. ACCOUNT DELETION (30-DAY GRACE PERIOD)
+    %% 5. IMMEDIATE ACCOUNT DELETION (NO 30-DAY GRACE)
     %% =========================================================
     rect rgb(255, 238, 238)
-        Note over User, Celery: 6. Account Deletion Request, Cancel & 30-Day Anonymization
-        User->>Backend: POST /me/deletion
-        Backend->>Database: Check no live booking, no UNPAID fare,<br/>no open dues or unsettled earnings
-        alt Blockers Exist
-            Backend-->>User: 409 / 422 Refused with reason
-        else Clean
-            Backend->>Database: Set deletion_requested_at = now() + log DELETION_REQUESTED
-            Backend-->>User: 200 OK (30-day grace started)
+        Note over User, Celery: 5. Account Deletion (Stop New Work -> Final Settlement -> Erase)
+        User->>Backend: DELETE /rider/me (or DELETE /driver/me) {confirm: true} (Idempotency-Key)
+        Backend->>Database: Stop new bookings / duty immediately & lock account checks
+        alt Obligations Remain (Live Ride, Open Debt, Unpaid Balance, Open Case)
+            Backend-->>User: 202 Accepted {status: "PENDING", reasons[], remaining_minor}
+            Note right of Backend: Restricted access via GET /account/deletion.<br/>Direct driver small balance triggers final settlement below COP 20,000.
+        else All Obligations Clear
+            Backend-->>User: 200 OK {status: "ERASED"}
         end
-
-        opt Cancelled Within 30 Days
-            User->>Backend: DELETE /me/deletion
-            Backend->>Database: Clear deletion_requested_at
-            Backend-->>User: 200 OK (deletion cancelled)
-        end
-
-        Celery->>Database: Daily 03:00 UTC job: find deletion_requested_at <= now() - 30 days
-        opt Direct Driver Balance < COP 20,000
-            Celery->>Database: Include in payout regardless of COP 20,000 minimum
-        end
-        Celery->>Database: Anonymize personal data & set is_deleted = true
+        Celery->>Database: finalize_deletions (Daily 03:00): erase personal data & set erased_at
+        Celery->>Storage: delete_files removes all S3 object versions (phone freed for new sign-up)
     end

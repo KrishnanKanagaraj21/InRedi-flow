@@ -1,119 +1,89 @@
 sequenceDiagram
     autonumber
-    title Inredi Phase 1 — Quote Calculation, Card Tokenization, Booking & Wompi Hold
+    title Inredi Phase 1 — Payment Sources (Card & Nequi), Quotes, Prior Debt & Booking
 
-    actor Customer as Customer (Booker)
+    actor Customer as Customer (Adult 18+)
     participant Backend as FastAPI Backend (/api/v1)
-    participant Database as PostgreSQL + PostGIS
+    participant Database as PostgreSQL 16 + PostGIS
     participant GoogleRoutes as Google Routes API
-    participant Wompi as Wompi Gateway
-    participant Celery as Celery (15-minute Check)
+    participant Celery as Celery Worker
+    participant Wompi as Wompi (Dev Mock Until Cutover)
+    participant WebSocket as WebSocket Service (/ws)
 
     %% =========================================================
-    %% 1. SAVE / MANAGE PAYMENT CARD
+    %% 1. SAVE CARD OR NEQUI PAYMENT SOURCE (NO RAW CARD DATA)
     %% =========================================================
     rect rgb(240, 240, 245)
-        Note over Customer, Wompi: 1. Save Card (Card Numbers Never Reach Inredi)
-        Customer->>Wompi: Tokenize card directly with Wompi SDK
-        Wompi-->>Customer: wompi_card_token
-        Customer->>Backend: POST /payment-sources {wompi_token}
-        Backend->>Wompi: Create payment source
-        Wompi-->>Backend: {wompi_source_ref, brand, last4}
-        Backend->>Database: Insert payment_sources (status=ACTIVE) + customer_logs (CARD_ADDED)
-        Backend-->>Customer: 201 Created {id, brand, last4, status}
+        Note over Customer, Wompi: 1. Save Card or Nequi Account (Acceptance Tokens From GET /app-settings)
+        alt Save Card
+            Customer->>Wompi: Tokenize card directly with Wompi SDK
+            Wompi-->>Customer: card_token
+            Customer->>Backend: POST /rider/payment-sources {type: CARD, card_token, acceptance_token, personal_data_token}
+            Backend->>Wompi: Create payment source (map personal_data_token -> accept_personal_auth)
+            Wompi-->>Backend: {wompi_source_ref, brand, last4}
+            Backend->>Database: Insert customer_payment_sources (status=ACTIVE)
+            Backend-->>Customer: 201 Created {status: "ACTIVE"}
+        else Save Nequi Account
+            Customer->>Backend: POST /rider/payment-sources {type: NEQUI, phone, acceptance_token, personal_data_token}
+            Backend->>Wompi: Request Nequi token for mobile number
+            Backend->>Database: Insert customer_payment_sources (status=PENDING)
+            Backend-->>Customer: 201 Created ("Aprueba en tu app Nequi")
+            Wompi->>Backend: POST /webhooks/wompi (nequi_token.updated: APPROVED | DECLINED)
+            Celery->>Wompi: If APPROVED -> create Wompi payment source
+            Celery->>Database: Update status=ACTIVE (or DECLINED)
+            Celery-->>WebSocket: Publish payment_source.changed
+            WebSocket-->>Customer: payment_source.changed {status}
+        end
     end
 
     %% =========================================================
-    %% 2. REQUEST QUOTE (SERVER-SIDE FARE ENGINE)
+    %% 2. MULTI-MODE QUOTE, COVERAGE CHECK & TOLL ADVISORY
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over Customer, GoogleRoutes: 2. Fixed-Fare Quote (5-Minute Signed Quote Token)
-        Customer->>Backend: POST /quotes {pickup: {lat, lng}, dropoff: {lat, lng}}
-        Backend->>Database: PostGIS ST_Covers check against cities.service_area (is_active=true)
-        alt Outside Every Active City or Different Cities
-            Backend-->>Customer: 422 CITY_NOT_AVAILABLE
-        else Same Active City (Bogotá / Medellín / Cali)
-            Backend->>GoogleRoutes: Compute route once (pickup -> dropoff)
-            GoogleRoutes-->>Backend: {distance_m, duration_s (with traffic), static_duration_s}
-            Backend->>Backend: Price every active ride_option using app/fares/constants.py
-            Note right of Backend: TAXI_METER: starting + floor(dist)*price + floor(traffic)*wait<br/>  + min + night(19:00-06:00)/Sunday/holiday + Bogotá door-to-door -> round 100<br/>PRIVATE_SIMPLE: base + pro-rated km + min -> min -> round 100<br/>No surge, no discounts, no rider fees
-            Backend->>Backend: Sign quote_token (HMAC/JWT, expires in 5 min)
-            Backend-->>Customer: 200 OK {city, options[{ride_option, fare_minor, breakdown, quote_token, expires_at}]}
+        Note over Customer, GoogleRoutes: 2. Fixed Base Quote (1 Route Call per Distinct Routing Mode)
+        Customer->>Backend: POST /rider/quotes {pickup, dropoff, filters?: {vehicle_type_id, min_driver_stars}}
+        Backend->>Database: PostGIS ST_Covers check (pickup in active city, drop-off in city or active city_places)
+        alt Outside Allowed Areas
+            Backend-->>Customer: 422 CITY_NOT_AVAILABLE (200 m pin suggestion offered for explicit reselection)
+        else Supported Area
+            Backend->>Database: Filter active categories, vehicle types & city_fares
+            Backend->>GoogleRoutes: Request 1 route per distinct routing_mode (CAR->DRIVE, MOTORBIKE->TWO_WHEELER, extraComputations: TOLLS)
+            GoogleRoutes-->>Backend: {distance_m, duration_s, static_duration_s, route_has_tolls}
+            Backend->>Backend: Price each option (CITY_STEPS / DISTANCE_TIME / FIXED)<br/>Set allowed_payment_methods (CASH only if allow_cash_payment=true)<br/>Resolve effective toll_mode (NONE / INCLUDED / ACTUAL) & notice version
+            Backend-->>Customer: 200 OK {city, pending_fares[], options[{fare_minor, toll_mode, allowed_payment_methods, quote_token (5 min)}]}
         end
     end
 
     %% =========================================================
-    %% 3. CREATE BOOKING & VALIDATION
+    %% 3. PRIOR UNPAID FARE CHECK & BOOKING (NO PRE-AUTH HOLD)
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over Customer, Database: 3. Create Booking (Server Locks Fare — Never Trusts App Fare)
-        Customer->>Backend: POST /bookings {quote_token, rider_type, customer_guest_id?, teen_customer_id?, payment_method, payment_source_id?}
-        Backend->>Backend: Verify quote_token signature & expiry
-        alt Token Invalid or Expired
-            Backend-->>Customer: 400 / 422 QUOTE_INVALID or QUOTE_EXPIRED
+        Note over Customer, Wompi: 3. Confirm Booking (No Pre-Authorization Hold in Phase 1)
+        alt Card or Nequi With Older UNPAID Fare
+            Customer->>Backend: POST /rider/bookings {quote_token, payment_method: CARD|NEQUI, ...}
+            Backend-->>Customer: 409 UNPAID_FARE (shows separate debt line, never mixed inside new fare)
+            Customer->>Backend: POST /rider/booking-payments/{id}/settle {customer_payment_source_id} (Idempotency-Key)
+            Backend->>Database: Save attempt SENT + outbox CHARGE_PAYMENT (oldest debt first)
+            Celery->>Wompi: Charge old debt once
+            Wompi-->>Backend: POST /webhooks/wompi -> APPROVED (or DECLINED)
+            Note right of Customer: If no answer after 20 sec, app offers Cash for the new ride<br/>(ONLY if the category allows cash)
         end
-        Backend->>Database: Check payer has no UNPAID fare
-        alt Has Unpaid Fare
-            Backend-->>Customer: 409 UNPAID_FARE (must settle first)
-        end
-        Backend->>Database: Check unique live booking index (live_self / live_guest / live_teen)
-        alt Already Has Live Booking
-            Backend-->>Customer: 409 LIVE_BOOKING_EXISTS
-        end
-        Backend->>Database: Insert bookings (quoted_fare_minor, tariff_label, fare_breakdown) + customer_logs (BOOKING_CREATED)
+
+        Customer->>Backend: POST /rider/bookings {quote_token, accept_actual_tolls?, rider, payment_method, customer_payment_source_id?} (Idempotency-Key)
+        Backend->>Database: Re-check idempotency key, quote signature/expiry, active category,<br/>changed toll terms (409 QUOTE_INVALID), payment policy (422 PAYMENT_METHOD_NOT_ALLOWED),<br/>active source (422 PAYMENT_SOURCE_NOT_ELIGIBLE), adult consent & live booking index
+        Backend->>Database: Insert bookings (status=SEARCHING, quoted_fare_minor, toll_mode, commission_percent)<br/>+ booking_events (CREATED, SEARCH_STARTED)<br/>+ outbox_events (NEXT_WAVE, run_at=+15 sec)
+        Backend-->>Customer: 201 Created {id, status: "SEARCHING", search_wave: 1}
+        Note right of Backend: Search starts immediately — card/Nequi is charged ONCE after drop-off
     end
 
     %% =========================================================
-    %% 4. PAYMENT METHOD BRANCH & WOMPI HOLD
-    %% =========================================================
-    rect rgb(255, 248, 230)
-        Note over Customer, Celery: 4. Cash vs Card Hold Gate (No Offers Before Hold Confirmed)
-        alt payment_method == CASH (including Nequi/DaviPlata/transfer to driver)
-            Backend->>Database: Update bookings.status = SEARCHING (search_attempt_no=1, wave=1)
-            Backend-->>Customer: 201 Created {id, status: "SEARCHING", quoted_fare_minor}
-        else payment_method == CARD
-            Backend->>Database: Check payment_sources.status != RIDES_BLOCKED
-            alt Card Blocked for Rides
-                Backend-->>Customer: 422 CARD_RIDES_BLOCKED ("Pay cash instead")
-            else Card Active
-                Backend->>Database: Insert payments (hold_minor=quoted_fare_minor, status=PENDING)
-                Backend->>Database: Set bookings.status = PAYMENT_PENDING
-                Backend->>Wompi: Request pre-authorization hold (reference = payment.id)
-                Backend-->>Customer: 201 Created {id, status: "PAYMENT_PENDING"}
-
-                Note over Wompi, Celery: Check up to 10 min via Webhook or 15-minute Polling Job
-                alt Hold Authorized
-                    Wompi->>Backend: POST /webhooks/wompi (transaction APPROVED)
-                    Backend->>Database: payments.status=AUTHORIZED, authorized_at=now()
-                    Backend->>Database: bookings.status = SEARCHING (starts Wave 1 dispatch)
-                    Backend-->>Customer: WebSocket booking.changed (SEARCHING)
-                else Hold Declined
-                    Wompi->>Backend: POST /webhooks/wompi (transaction DECLINED)
-                    Backend->>Database: payments.status=FAILED, bookings.status=PAYMENT_FAILED
-                    Backend->>Database: Mark payment_sources.status = RIDES_BLOCKED
-                    Backend-->>Customer: WebSocket booking.changed (PAYMENT_FAILED — prompt Cash)
-                else Wompi Timeout / Result Unknown
-                    Backend->>Database: payments.status = UNKNOWN (never retry blindly)
-                    Celery->>Wompi: Query transaction status by reference (every 15 min)
-                    Wompi-->>Celery: Final status (APPROVED / DECLINED)
-                end
-            end
-        end
-    end
-
-    %% =========================================================
-    %% 5. FREE PRE-PICKUP CANCELLATION
+    %% 4. FREE PRE-PICKUP CANCELLATION
     %% =========================================================
     rect rgb(255, 238, 238)
-        Note over Customer, Wompi: 5. Customer Cancels Before Trip Starts (Free)
-        opt Cancel During PENDING_APPROVAL / PAYMENT_PENDING / SEARCHING / ASSIGNED / ARRIVED
-            Customer->>Backend: POST /bookings/{id}/cancel {reason, note?}
-            Backend->>Database: bookings.status=CANCELLED, cancelled_by=CUSTOMER, cancel_reason
-            Backend->>Database: Close all OPEN booking_offers (reason=CANCELLED)
-            Backend->>Database: Insert customer_logs (BOOKING_CANCELLED)
-            opt Card Hold Exists
-                Backend->>Wompi: Void card hold (payments.status = VOIDED)
-            end
-            Backend-->>Customer: 200 OK (no cancellation fee in Phase 1)
+        Note over Customer, Database: 4. Customer Cancels Before Trip Starts (Free)
+        opt Cancel While SEARCHING / RETRY_AVAILABLE / ASSIGNED / ARRIVED
+            Customer->>Backend: POST /rider/bookings/{id}/cancel {reason, note?}
+            Backend->>Database: Set status=CANCELLED, cancelled_by=CUSTOMER + booking_events (CANCELLED)<br/>Close all OPEN booking_offers (reason=CANCELLED)
+            Backend-->>Customer: 200 OK (no cancellation fee in Phase 1, no hold to void)
         end
     end

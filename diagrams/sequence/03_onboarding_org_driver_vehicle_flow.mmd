@@ -1,112 +1,98 @@
 sequenceDiagram
     autonumber
-    title Inredi Phase 1 — Onboarding & Verification (Organizations, Drivers & Vehicles)
+    title Inredi Phase 1 — Onboarding, Whole-Revision Reviews & Multi-Driver Vehicles
 
-    actor OrgAdmin as Organization Admin (Fleet Company)
+    actor OrgAdmin as Organization Admin
     actor Driver as Driver (Direct / Fleet)
     actor Superadmin as Superadmin
     participant Backend as FastAPI Backend (/api/v1)
-    participant Database as PostgreSQL
-    participant Twilio as Twilio (SMS)
-    participant PushService as Push Notifications (FCM / APNs)
+    participant Database as PostgreSQL 16
+    participant Celery as Celery Worker
+    participant Email as SMTP Email
+    participant PushService as Push Notifications (FCM)
 
     %% =========================================================
-    %% 1. BOOTSTRAP SEED
+    %% 1. BOOTSTRAP SEED (NO CITIES OR FARES)
     %% =========================================================
     rect rgb(240, 240, 245)
-        Note over Superadmin, Database: 1. Deploy Bootstrap Seed (Idempotent)
-        Backend->>Database: alembic upgrade head && python -m app.cli seed
-        Database-->>Database: 1. First SUPERADMIN from .env (only if email missing)<br/>2. vehicle_categories (TAXI, PRIVATE_CAR, MOTORCYCLE — MOTOCARRO off)<br/>3. ride_options (TAXI, GO, XL, MOTO)<br/>4. cities (Bogotá 11001, Medellín 05001, Cali 76001 — TAXI on only)
+        Note over Superadmin, Database: 1. Deploy Bootstrap Seed (Idempotent, Stable UUIDs)
+        Backend->>Database: alembic upgrade head & python -m app.cli seed
+        Database-->>Database: 1. Superadmin from .env (only if email missing)<br/>2. Taxi category (cash allowed, affiliation required, C1-C3, 4-6 seats)<br/>3. 12 editable Taxi checklist rows (inserted once only)<br/>4. Vehicle types: InRedi Taxi (active) & InRedi Taxi XL (inactive)
         Backend->>Database: Insert superadmin_logs (SEED_APPLIED)
     end
 
     %% =========================================================
-    %% 2. ORGANIZATION REQUEST & REVIEW
+    %% 2. ORGANIZATION CONTACT FORM -> CREATE AND ACTIVATE
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over OrgAdmin, PushService: 2. Fleet Organization Onboarding (Public Request Form)
-        OrgAdmin->>Backend: POST /uploads (RUT, Chamber <=30 days, Rep ID, Bank Certificate <=30 days,<br/>Taxi also: Transport Authorization, Liability Insurance)
-        OrgAdmin->>Backend: POST /organizations (company, NIT, representative, admin, bank, documents[])
-        Backend->>Database: Insert organizations (status=PENDING, bank_status=PENDING)
-        Backend->>Database: Insert admins (role=ORG_ADMIN, is_active=false, bcrypt hash)
-        Backend->>Database: Insert documents (linked to organization_id)
-        Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
-        Backend-->>OrgAdmin: 201 Created ("We will review your request")
+        Note over OrgAdmin, Email: 2. Fleet Organization Onboarding (Contact Form -> Create & Activate)
+        OrgAdmin->>Backend: POST /contact-inquiries {type: ORGANIZATION, company_name, city_name, vehicle_count, accept_privacy: true}
+        Backend->>Database: Insert contact_inquiries (status=NEW)
+        Backend->>Email: Notify Superadmin (new contact request)
+        Superadmin->>Backend: PATCH /superadmin/contact-inquiries/{id} {status: CONTACTED}
+        Note right of Superadmin: Superadmin calls company and collects documents offline
 
-        Superadmin->>Backend: GET /organizations?status=PENDING
-        Superadmin->>Backend: GET /organizations/{id} (5-minute signed doc URLs)
-        Note right of Superadmin: Verify NIT match across RUT/Chamber/Bank,<br/>representative ID match, taxi authorization & city
-        Superadmin->>Backend: PATCH /organizations/{id} {status, review_note, bank_status, documents[{id, valid_until}]}
-        alt ON_HOLD
-            Backend->>Database: Set status=ON_HOLD + superadmin_logs (REVIEW_DECISION)
-            Backend->>PushService: Notify Org Admin (REVIEW_RESULT with note)
-            OrgAdmin->>Backend: Correct documents/fields & resubmit -> PENDING
-        else REJECTED
-            Backend->>Database: Set status=REJECTED (final) + superadmin_logs
-            Backend->>PushService: Notify Org Admin (REVIEW_RESULT)
-        else APPROVED
-            Backend->>Database: Set organization APPROVED, bank_status APPROVED,<br/>admins.is_active = true + superadmin_logs
-            Backend->>PushService: Notify Org Admin (REVIEW_RESULT)
-        end
+        Superadmin->>Backend: POST /superadmin/organizations (company, NIT, representative, admin, bank-only payout account)
+        Backend->>Database: Save inactive DRAFT organization + inactive ORG_ADMIN + payout_accounts
+        Superadmin->>Backend: POST /superadmin/organizations/{id}/documents (RUT, Chamber <=30d, Rep ID, Bank Cert <=30d, Taxi Auth, Liability)
+        Superadmin->>Backend: PATCH /superadmin/organizations/{id} {activate: true, documents[]}
+        Backend->>Database: DRAFT -> APPROVED (single workflow, no separate queue)<br/>Activate ORG_ADMIN + outbox SEND_TEMPORARY_PASSWORD
+        Celery->>Email: Send portal link & temporary password (bcrypt hash saved only)
+        OrgAdmin->>Backend: POST /organization/me/first-sign-in {new_password, accept_terms: true}
+        Backend->>Database: Open portal & record organization_admin_logs (TERMS_ACCEPTED)
     end
 
     %% =========================================================
-    %% 3. FLEET DRIVER INVITE & DIRECT DRIVER APPLICATION
+    %% 3. DRIVER & VEHICLE WHOLE-REVISION REVIEWS
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over OrgAdmin, PushService: 3. Driver Onboarding (Direct Self-Apply vs Fleet Invited)
-        alt Fleet Driver (Added by Approved Organization)
-            OrgAdmin->>Backend: POST /drivers {first_names, last_names, phone, id_type, id_number, vehicle_category_id}
-            Backend->>Database: Insert drivers (type=FLEET, status=INVITED, organization_id)
-            Backend->>Database: Insert admin_logs (DRIVER_ADDED)
-            Backend->>Twilio: Send invite SMS to driver phone
-            Driver->>Backend: POST /auth/otp + /auth/otp/verify
-            Note right of Backend: Existing INVITED record found by phone
-            Driver->>Backend: PATCH /me (personal data, gender, address, licence, documents[],<br/>taxi control card if TAXI, submit=true — NO payout account)
-        else Direct (Independent) Driver
-            Driver->>Backend: POST /auth/otp + /auth/otp/verify
-            Driver->>Backend: GET /catalog (active cities, categories, required documents, licences)
-            Driver->>Backend: PATCH /me (city, fixed vehicle_category_id, personal data, gender,<br/>ID front/back, selfie, licence, control card if TAXI,<br/>optional bank/Nequi/DaviPlata + certificate, submit=true)
+        Note over OrgAdmin, PushService: 3. Driver Onboarding (Separate Whole-Revision Decision)
+        alt Fleet Driver (Organization Admin Enters Everything)
+            OrgAdmin->>Backend: POST /organization/drivers (city, category, full profile — encrypted ID/licence)
+            OrgAdmin->>Backend: POST /organization/drivers/{id}/documents (active category checklist)
+            OrgAdmin->>Backend: PATCH /organization/drivers/{id} {submit: true}
+            Note right of OrgAdmin: No payout account for fleet drivers.<br/>Driver fills in NO form — accepts terms on first OTP sign-in.
+        else Direct Driver (Self-Applies in Driver App)
+            Driver->>Backend: GET /app-settings (active cities, categories & editable checklists)
+            Driver->>Backend: PATCH /driver/me (city, fixed category, profile, optional BANK/NEQUI, accept_terms=true, submit=true)
+            Driver->>Backend: POST /driver/documents (active checklist + BANK_CERTIFICATE if payout account)
         end
-        Backend->>Database: Validate licence_category against vehicle_category
-        alt Licence Mismatch
-            Backend-->>Driver: 422 LICENCE_CATEGORY_NOT_ACCEPTED
-        else Valid
-            Backend->>Database: Set drivers.status = PENDING + driver_logs (APPLICATION_SUBMITTED)
-            Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
-            Superadmin->>Backend: PATCH /drivers/{id} {status, review_note, bank_status?, documents[{id, valid_until}]}
-            Note right of Superadmin: Checks selfie vs ID, gender, licence category,<br/>control card (taxi), payout holder = driver
-            Backend->>Database: Update status (APPROVED / ON_HOLD / REJECTED) + superadmin_logs
-            Backend->>PushService: Notify Driver (and OA if FLEET) -> REVIEW_RESULT
+
+        Backend->>Database: Check unique phone / id_number_hash (409 ALREADY_REGISTERED if taken)<br/>Check active required documents & licence category -> status=PENDING (pending_revision)
+        Superadmin->>Backend: GET /superadmin/drivers/{id} (logs DOCUMENTS_VIEWED)
+        Superadmin->>Backend: PATCH /superadmin/drivers/{id} {revision_id, status: APPROVED|REJECTED, review_note?}
+        Note right of Database: One decision per complete driver revision (no per-document decisions).<br/>Stale revision returns 409 APPLICATION_CHANGED.<br/>Payout account reviewed separately.
+        alt Fleet Driver Decision
+            Celery->>Email: Email single outcome to Organization Admin (instructs driver to sign in)
+        else Direct Driver Decision
+            Celery->>PushService: Inbox + Push REVIEW_RESULT to Direct Driver
         end
     end
 
     %% =========================================================
-    %% 4. VEHICLE REGISTRATION, RIDE OPTIONS & MAPPING
+    %% 4. VEHICLE REGISTRATION, CHANGE TAXI & MULTI-DRIVER ASSIGNMENT
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over OrgAdmin, PushService: 4. Vehicle Registration, Ride Options & Driver Mapping
-        alt Direct Driver Vehicle
-            Driver->>Backend: POST /vehicles (plate, city, specs, owned_by, documents[], photos)
+        Note over OrgAdmin, PushService: 4. Vehicle Revision Review, Change Taxi & Multi-Driver Fleet Assignment
+        alt Direct Driver Vehicle (or Change Taxi)
+            Driver->>Backend: POST /driver/vehicle (plate, is_ev, seats, first_registered_on, affiliation if required, owner if not own)
+            Driver->>Backend: POST /driver/vehicle/documents (active checklist + OWNER_PERMISSION if third-party)
+            Driver->>Backend: PATCH /driver/vehicle {submit: true}
+            Note right of Driver: Old taxi keeps working while at most 1 replacement waits (409 VEHICLE_REQUEST_OPEN)
         else Fleet Vehicle
-            OrgAdmin->>Backend: POST /vehicles (plate, city, specs, owned_by, documents[], photos)
+            OrgAdmin->>Backend: POST /organization/vehicles (city, category, plate, is_ev, seats, affiliation if required)
+            OrgAdmin->>Backend: POST /organization/vehicles/{id}/documents + PATCH {submit: true}
         end
-        Note right of Backend: Ownership documents by owned_by:<br/>DRIVER/ORG: none | THIRD_PARTY: owner authorization + ID/RUT | LEASING: contract<br/>RTM required if age >= 2 years (taxi/moto) or >= 5 years (private car)
-        Backend->>Database: Insert vehicles (status=PENDING) & suggest ride_option_codes:<br/>TAXI->TAXI | PRIVATE_CAR 4+->GO | 6+->GO,XL | MOTO->MOTO
-        Backend->>Database: Insert admin_logs / driver_logs (VEHICLE_REGISTERED)
-        Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
 
-        Superadmin->>Backend: PATCH /vehicles/{id} {status: APPROVED, ride_option_codes, documents[{id, valid_until}]}
-        Backend->>Database: Confirm ride_option_codes, store valid_until + superadmin_logs
-        Backend->>PushService: Notify owner (REVIEW_RESULT)
+        Superadmin->>Backend: PATCH /superadmin/vehicles/{id} {revision_id, status: APPROVED|REJECTED, vehicle_type_ids?}
+        Backend->>Database: Enforce seat & EV-only eligibility -> insert vehicle_type_mappings
+        Note right of Database: Rejected change never replaces last approved version.
 
-        OrgAdmin->>Backend: PUT /vehicles/{id}/driver {driver_id} (or Direct Driver maps own)
-        Backend->>Database: Validate both APPROVED, same city & category,<br/>unique indexes map_driver & map_vehicle
-        Backend->>Database: Insert drivers_vehicle_map (is_active=true) + admin_logs (VEHICLE_MAPPED)
-        Backend-->>OrgAdmin: 200 OK
-
-        opt Unmap Vehicle (Driver Must Be Off Duty)
-            OrgAdmin->>Backend: DELETE /vehicles/{id}/driver
-            Backend->>Database: Set drivers_vehicle_map is_active=false, ended_at=now()
+        alt Direct Driver Switches Approved Taxi
+            Driver->>Backend: PUT /driver/vehicle/assignment {vehicle_id} (must be Off Duty)
+            Backend->>Database: End previous assignment & activate new taxi in one transaction
+        else Organization Assigns Multiple Drivers (Any Day, No Review)
+            OrgAdmin->>Backend: PUT /organization/vehicles/{id}/driver {driver_id} (same city & category, driver Off Duty)
+            Backend->>Database: Insert driver_vehicle_assignments (multiple drivers allowed per company taxi)
         end
     end

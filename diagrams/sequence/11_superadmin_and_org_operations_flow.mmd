@@ -1,89 +1,73 @@
 sequenceDiagram
     autonumber
-    title Inredi Phase 1 — Organization Portal & Superadmin Operations Flow
+    title Inredi Phase 1 — Dynamic Catalog Setup, Organization Portal & Superadmin Operations
 
-    actor OrgAdmin as Organization Admin (6-Tab Portal)
-    actor Superadmin as Superadmin (10-Tab Portal)
+    actor Superadmin as Superadmin (14-Tab Portal)
+    actor OrgAdmin as Organization Admin (8-Screen Portal)
     participant Backend as FastAPI Backend (/api/v1)
-    participant Database as PostgreSQL
-    participant WebSocket as WebSocket Service
-    participant Wompi as Wompi Gateway
-    participant PushService as Push Notifications (FCM / APNs)
+    participant Database as PostgreSQL 16 + PostGIS
+    participant OpenStreetMap as OpenStreetMap Search
+    participant GooglePlaces as Google Places API
+    participant GoogleRoutes as Google Routes API
+    participant WebSocket as WebSocket Service (/ws)
 
     %% =========================================================
-    %% 1. ORGANIZATION PORTAL DAY-TO-DAY OPERATIONS
+    %% 1. DYNAMIC CATALOG SETUP (CATEGORIES -> TYPES -> CITIES -> FARES)
+    %% =========================================================
+    rect rgb(240, 242, 248)
+        Note over Superadmin, GoogleRoutes: 1. Superadmin Dynamic Configuration (4 Setup Tabs)
+        Superadmin->>Backend: POST /superadmin/vehicle-categories {name, plate_service, requires_affiliation, routing_mode, allow_cash_payment}
+        Backend->>Database: Create inactive category + independent copies of ID front/back, selfie & licence
+        Superadmin->>Backend: POST/PATCH/DELETE /superadmin/document-requirements (Driver & Vehicle checklists)
+        Note right of Backend: Any item can be optional, renamed, deactivated or restored.<br/>Updates settings_version & broadcasts app_settings.changed.
+        Superadmin->>Backend: PATCH /superadmin/vehicle-categories/{id} {is_active: true} (PRIVATE requires confirm_text)
+
+        Superadmin->>Backend: POST /superadmin/vehicle-types {vehicle_category_id, name, capacity, min_seats, ev_only}
+        Superadmin->>Backend: PATCH /superadmin/vehicle-types/{id} {add_to_vehicle_ids[]} (bulk-tick fitting approved vehicles)
+
+        Superadmin->>Backend: GET /superadmin/map-search?q=Medellín, Antioquia
+        Backend->>OpenStreetMap: Single search request per tap (GeoJSON backup supported)
+        Superadmin->>Backend: POST /superadmin/cities {map_ref} (starts inactive)
+        Superadmin->>Backend: POST /superadmin/city-places {city_id, type: CITY|AIRPORT, map_ref} (starts Off)
+        Superadmin->>Backend: PATCH /superadmin/cities/{id} {test_addresses[] (min 3), is_active: true}
+        Backend->>GooglePlaces: Resolve test address coordinates & verify ST_Covers (422 CITY_TEST_FAILED if any fails)
+
+        Superadmin->>Backend: POST /superadmin/city-fares/preview (standard example or map route)
+        Backend->>GoogleRoutes: Preview using selected vehicle type's routing mode
+        Superadmin->>Backend: POST /superadmin/city-fares {pricing_model, waiting_policy, toll_mode, fixed_fares[], copy_to_city_ids[]?}
+        Note right of Database: Saves new immutable version_no, previous version becomes inactive.<br/>Copying to other cities resets ACTUAL toll_mode to NONE & omits fixed prices.
+    end
+
+    %% =========================================================
+    %% 2. ORGANIZATION PORTAL (8 SCREENS, FLEET SCOPE)
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over OrgAdmin, Database: 1. Organization Portal (Fleet Scope Only)
-        OrgAdmin->>Backend: GET /drivers & GET /vehicles (own organization_id)
-        Backend-->>OrgAdmin: Fleet status, documents, mapped vehicles, rides by month, dues
-        OrgAdmin->>Backend: GET /bookings?month=&driver_id= (Rides tab)
-        OrgAdmin->>Backend: GET /earnings & GET /payouts (Earnings & Payouts tab)
-        opt Update Company Bank Account
-            OrgAdmin->>Backend: PATCH /me {bank details + bank certificate file_key}
-            Backend->>Database: Reset bank_status=PENDING, bank_updated_at=now()<br/>(48 hours payout hold) + admin_logs (BANK_CHANGED)
-            Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
+        Note over OrgAdmin, Database: 2. Organization Portal Day-to-Day Operations
+        OrgAdmin->>Backend: GET /organization/drivers & GET /organization/vehicles
+        OrgAdmin->>Backend: GET /organization/bookings?month=&driver_id= (Rides screen)
+        OrgAdmin->>Backend: GET /organization/earnings & GET /organization/payouts (Monthly bank payouts + in-app Pay dues)
+        opt Update Company Bank Account (Bank Only)
+            OrgAdmin->>Backend: PATCH /organization/me {payout_account}
+            Backend->>Database: New payout_accounts row (PENDING) + 48-hour payout hold + organization_admin_logs (BANK_CHANGED)
         end
-        opt Deactivate or Remove Fleet Driver (Not on Live Trip)
-            OrgAdmin->>Backend: PATCH /drivers/{id} {is_active: false}
-            Backend->>Database: Update driver + admin_logs (DRIVER_REMOVED)
-        end
-        opt Raise Support Ticket
-            OrgAdmin->>Backend: POST /support-tickets {category, description}
-            Backend->>Database: Insert support_tickets (raised_by=ORG_ADMIN)
-        end
-        OrgAdmin->>Backend: GET /organizations/{id} (Company tab — read-only)
+        OrgAdmin->>Backend: POST /organization/support-tickets (chat with up to 5 images per message)
+        OrgAdmin->>Backend: GET /organization/logs?actor_type=ORG_ADMIN|DRIVER (scoped to membership period)
     end
 
     %% =========================================================
-    %% 2. SUPERADMIN DASHBOARD & LIVE ALERTS
+    %% 3. SUPERADMIN ALERTS, SUPPORT, FINANCE & AUDIT LOGS
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over Superadmin, Wompi: 2. Superadmin Dashboard, Monitoring & Live SOS
-        Superadmin->>Backend: GET /dashboard
-        Backend->>Database: Count live searches/trips, open SOS, pending reviews, next payout
-        Backend->>Wompi: Check Wompi available balance (alert if low for payouts)
-        Backend-->>Superadmin: 200 OK (dashboard metrics + alerts)
-
-        WebSocket-->>Superadmin: sos.changed (OPEN — plays sound in portal until acknowledged)
-        Superadmin->>Backend: GET /sos
-        Superadmin->>Backend: PATCH /sos/{id} {status: ACKNOWLEDGED | RESOLVED, resolution_note}
-        Backend->>Database: Update sos_cases + superadmin_logs (SOS_ACKNOWLEDGED)
-    end
-
-    %% =========================================================
-    %% 3. SUPERADMIN MANAGEMENT & INTERVENTIONS
-    %% =========================================================
-    rect rgb(255, 248, 230)
-        Note over Superadmin, PushService: 3. Fleet, Customer, Booking, Payout & Ticket Actions
-        par Update Vehicle Ride Options Later
-            Superadmin->>Backend: PATCH /vehicles/{id} {ride_option_codes}
-            Backend->>Database: Update vehicles + superadmin_logs (RIDE_OPTIONS_CHANGED)
-        and Customer Lookup & Safety Ban
-            Superadmin->>Backend: GET /customers?q=phone_or_name
-            Superadmin->>Backend: GET /customers/{id} (family links, guests, bookings, tickets)
-            Superadmin->>Backend: PATCH /customers/{id} {is_active: false, disabled_reason}
-            Backend->>Database: Disable customer + superadmin_logs (ACCOUNT_DISABLED)
-        and Force-Close Stuck Trip
-            Superadmin->>Backend: GET /bookings?stuck=true
-            Superadmin->>Backend: POST /bookings/{id}/status {status: COMPLETED, reason}
-            Backend->>Database: Close at locked fare + superadmin_logs (TRIP_CLOSED)
-        and Payout Oversight
-            Superadmin->>Backend: GET /payouts?cycle=&status=
-            Note right of Superadmin: Monitor PENDING, SUBMITTED, PAID, FAILED, WAITING_FUNDS
-        and Resolve Support Ticket
-            Superadmin->>Backend: GET /support-tickets?category=&status=
-            Superadmin->>Backend: PATCH /support-tickets/{id} {status: RESOLVED, resolution_note, refund_minor?}
-            Backend->>PushService: Notify reporter (TICKET_UPDATED)
-        end
-    end
-
-    %% =========================================================
-    %% 4. AUDIT LOGS (READ-ONLY, SUPERADMIN ONLY)
-    %% =========================================================
-    rect rgb(245, 238, 255)
-        Note over Superadmin, Database: 4. Unified Audit Log Viewer (4 Append-Only Tables)
-        Superadmin->>Backend: GET /logs?actor_type=SUPERADMIN|ORG_ADMIN|CUSTOMER|DRIVER&actor_id&action&from&to
-        Backend->>Database: Query superadmin_logs / admin_logs / customer_logs / driver_logs
-        Backend-->>Superadmin: 200 OK {items, page, total}
+        Note over Superadmin, WebSocket: 3. Superadmin Monitoring, Finance, Support & Audit Logs
+        Superadmin->>Backend: GET /superadmin/alerts (persistent cross-page header alerts — no statistics)
+        WebSocket-->>Superadmin: sos.changed (OPEN — plays sound until acknowledged)
+        Superadmin->>Backend: GET /superadmin/bookings?stuck=true & POST /superadmin/bookings/{id}/close
+        Superadmin->>Backend: GET /superadmin/finance/summary?from=&to= (4 operational cards + cached Wompi balance)
+        Superadmin->>Backend: GET /superadmin/finance/transactions?scope=ALL|RIDER
+        Superadmin->>Backend: PATCH /superadmin/customers/{id} {is_active: false, disabled_reason} (or sign_out: true)
+        Superadmin->>Backend: PATCH /superadmin/drivers/{id} {sign_out: true} (ends sessions & duty after live trip)
+        Superadmin->>Backend: PATCH /superadmin/support-tickets/{id} {status: RESOLVED, response?, resolution_note}
+        Note right of Database: RESOLVED closes ticket forever (409 TICKET_CLOSED on further messages)
+        Superadmin->>Backend: GET /superadmin/logs?actor_type=SUPERADMIN|ORG_ADMIN|CUSTOMER|DRIVER
+        Note right of Database: Append-only logs across all 4 tables, including DOCUMENTS_VIEWED
     end

@@ -1,52 +1,52 @@
 flowchart LR
-    %% Core Booking, Dispatch & Money Settlement Flow
-    subgraph BOOKING_STATE["Booking Lifecycle"]
-        Q["Quote (5 min)\nSigned Token"] --> B["POST /bookings"]
-        B -->|Teen| PA["PENDING_APPROVAL\n(3 min Adult Timer)"]
-        PA -->|Declined / Expired| END_DEC(["DECLINED / EXPIRED"])
-        PA -->|Approved| PP
-        B -->|Self / Guest| PP{"Payment Method?"}
-        PP -->|Card| HOLD["PAYMENT_PENDING\nWompi Hold"]
-        HOLD -->|Declined| PFAIL(["PAYMENT_FAILED\n(Pay Cash)"])
-        HOLD -->|Authorized| SRCH
-        PP -->|Cash| SRCH
+    %% Core Booking, Dispatch, Tolls & Money Settlement Flow (Updated Phase 1)
+    subgraph BOOKING_STATE["Booking & Toll Lifecycle"]
+        Q["Quote (5 min)\n1 Route Call per Mode\nFilters + Toll Notice"] --> B["POST /rider/bookings\n(Idempotency-Key)"]
+        B --> DEBT{"Digital Method &\nOld UNPAID Fare?"}
+        DEBT -->|Yes| PAY_OLD["Confirm & Settle Old Debt\n(Oldest First)"]
+        PAY_OLD -->|Paid| SRCH
+        PAY_OLD -->|Declined / 20s Timeout| CASH_ALT(["Another Source or Cash\n(If Category Allows)"])
+        DEBT -->|No / Cash Allowed| SRCH
 
-        SRCH["SEARCHING (45s)\nW1: 1.5km (0-15s)\nW2: 3.5km (15-30s)\nW3: 6.0km (30-45s)"]
-        SRCH -->|No Accept in 45s| RETRY["RETRY_AVAILABLE\n(30s Window)"]
+        SRCH["SEARCHING (45 s)\nW1: 1.5 km | W2: 3.5 km | W3: 6.0 km\n(Outbox + worker-dispatch)"]
+        SRCH -->|Category Turned Off| CAT_CANC(["CANCELLED Free\n(CATEGORY_INACTIVE)"])
+        SRCH -->|No Accept in 45 s| RETRY["RETRY_AVAILABLE\n(30 s Window)"]
         RETRY -->|Retry| SRCH
         RETRY -->|Timeout| NODRV(["NO_DRIVER"])
-        SRCH -->|Customer Cancels| CANC(["CANCELLED"])
+        SRCH -->|Customer Cancels| CANC(["CANCELLED Free"])
 
-        SRCH -->|1st Driver Accepts| ASG["ASSIGNED\n4-digit PIN + Chat"]
+        SRCH -->|Locked 1st Accept| ASG["ASSIGNED\n4-digit PIN + /t/token\nPer-Driver Chat"]
         ASG -->|Driver Releases| SRCH
-        ASG -->|Driver <= 150m| ARR["ARRIVED\n5-min Wait"]
+        ASG -->|<= 150 m, Accuracy <= 50 m| ARR["ARRIVED\n5-min Wait"]
         ARR -->|5 min No Rider| NS(["NO_SHOW (COP 0)"])
-        ARR -->|Valid PIN| INP["IN_PROGRESS\nGPS 4s + Stuck Check"]
-        INP -->|Normal / Stuck Close| COMP["COMPLETED\n(Locked Fare)"]
-        INP -->|Early End| EAR["ENDED_EARLY\n(Re-priced or COP 0)"]
+        ARR -->|Valid PIN| INP["IN_PROGRESS\nGPS 4 s + Route 15 s (90 d)\nACTUAL Toll Receipts"]
+        INP -->|Preview + end_token| COMP["COMPLETED\n(Base + Eligible Tolls)"]
+        INP -->|Early / Safety| EAR["ENDED_EARLY\n(Re-priced <= Quote /\nREVIEW / COP 0)"]
     end
 
-    subgraph MONEY_STATE["Settlement, Commission & Payouts"]
-        COMP & EAR -->|Card| CAP{"Hold Valid?"}
-        CAP -->|Yes| W_CAP["Wompi Capture\n(or Partial / Refund Diff)"]
-        CAP -->|Expired| W_DIR["Direct Card Charge"]
-        W_DIR -->|Fails| UNPAID["UNPAID Fare\n7-day Payment Link\n(Blocks New Bookings)"]
-        UNPAID -->|Paid| EARN_REC
-        W_CAP & W_DIR -->|Captured| EARN_REC["85% Earning Created\n(Available after 48h)"]
+    subgraph MONEY_STATE["Async Settlement, Guarantee, Dues & Payouts"]
+        COMP & EAR -->|Card / Nequi| OUTBOX["Outbox CHARGE_PAYMENT\nAttempt Saved SENT First\n(Mock / Wompi)"]
+        OUTBOX -->|APPROVED| PAID["PAID\n85% Fare + 100% Tolls\n(Mature After 48 h)"]
+        OUTBOX -->|TIMEOUT| UNK["UNKNOWN\nReconcile Every 5 min\n(Case After 30 min)"]
+        OUTBOX -->|DECLINED / ERROR| UNPAID["UNPAID Fare\nReminders Days 1, 3, 6\n(2 Declines = RIDES_BLOCKED)"]
+        UNPAID -->|Day 7 Valid Trip| GUAR["Guarantee Credit Once"]
+        UNPAID -->|Rider Pays Later| PAID
 
-        COMP & EAR -->|Cash| CASH_CHK{"Driver Cash\nConfirmation"}
-        CASH_CHK -->|FULL| DUES_REC["15% Dues Created\n(OPEN)"]
-        CASH_CHK -->|SHORT / REFUSED / DISPUTED| TKT["Support Ticket\n(Dues Paused)"]
+        COMP & EAR -->|Cash| CASH_CHK{"Cash Report\n(PENDING Allowed)"}
+        CASH_CHK -->|FULL| DUES["15% Base Commission\n(OPEN Due - No Tolls)"]
+        CASH_CHK -->|SHORT / REFUSED / DISPUTED| TKT["Support Ticket\n(No Dues Until Resolved)"]
 
-        EARN_REC --> NET["Scheduled Payout Run\nDirect: Mon 09:00\nOrg: 1st Bus. Day 09:00"]
-        DUES_REC --> NET
-        NET -->|Net >= COP 20,000| WOMPI_OUT["Wompi Payout\n(48h Bank Change Hold)"]
-        NET -->|Net < 0: Remaining Dues| DUES_LNK["7-day Wompi Link\n(>7d or >100k Blocks Duty)"]
+        PAID & GUAR --> NET["Daily Payout Run 09:00 Bogota\nDirect: Mon (Bank / Nequi)\nOrg: 1st Weekday (Bank Only)"]
+        DUES --> NET
+        NET -->|Net >= COP 20,000| OUT["Wompi Payout\n(48 h Account Hold;\nWAITING_FUNDS Retried Daily)"]
+        NET -->|0 < Net < COP 20,000| CARRY["CARRIED_FORWARD"]
+        NET -->|Uncovered Remainder| PAY_DUES["In-App Pay Dues\n(One-Time Card / Nequi)\n>7 d or >100k Blocks Duty"]
+        PAID --> ADJ["Finance: Manual Refunds\n& Adjustments (REQUESTED ->\nPROCESSING -> VERIFIED)"]
     end
 
     classDef state fill:#0f766e,stroke:#115e59,color:#ffffff;
     classDef money fill:#1d4ed8,stroke:#1e40af,color:#ffffff;
     classDef stop fill:#b91c1c,stroke:#991b1b,color:#ffffff;
     class SRCH,ASG,ARR,INP,COMP,EAR state;
-    class EARN_REC,DUES_REC,NET,WOMPI_OUT money;
-    class END_DEC,PFAIL,NODRV,CANC,NS,UNPAID,DUES_LNK stop;
+    class OUTBOX,PAID,GUAR,DUES,NET,OUT,CARRY,ADJ money;
+    class CAT_CANC,NODRV,CANC,NS,UNK,UNPAID,PAY_DUES,CASH_ALT stop;

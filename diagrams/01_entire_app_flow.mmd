@@ -2,64 +2,72 @@ flowchart TB
     %% Entire Inredi Phase 1 Application Architecture & End-to-End Flow
     subgraph INTERFACES["4 Interfaces & Roles"]
         direction LR
-        CA["Customer App\n(Android / iOS)\nAdults 18+ & Teens 14-17\nPhone + SMS OTP"]
-        DA["Driver App\n(Android / iOS)\nDirect & Fleet Drivers\nPhone + SMS OTP"]
-        OA["Organization Portal\n(Web)\nFleet Company Admin\nEmail + Password"]
-        SA["Superadmin Portal\n(Web)\nInredi Operations Team\nEmail + Password"]
+        CA["Customer App\n(Android / iOS)\nAdults 18+ Only (Teens Disabled)\nPhone + Onurix SMS OTP"]
+        DA["Driver App\n(Android / iOS)\nDirect & Fleet Drivers\nPhone + Onurix SMS OTP\n(1 Active Phone Session)"]
+        OA["Organization Portal\n(Web - 8 Screens)\nFleet Company Admin\nEmail + Password + SMTP Email"]
+        SA["Superadmin Portal\n(Web - 14 Tabs)\nInredi Operations Team\nEmail + Password + 6-digit Email Code"]
     end
 
-    subgraph ONBOARDING["1. Onboarding & Approval"]
-        ORG_REQ["Org Request Form\n(Public Web)\nCompany, Bank, Docs"] --> SA_REV["Superadmin Review\nPENDING -> APPROVED /\nON_HOLD / REJECTED\n(+ valid_until dates)"]
-        DRV_APP["Direct Driver Apply\nor Fleet Driver Invited\n(+ Vehicle & Docs)"] --> SA_REV
-        SA_REV -->|Org Approved| OA_ACT["Org Admin Active\nAdds Fleet Drivers & Vehicles\nMaps Driver to Vehicle"]
-        SA_REV -->|Driver & Vehicle Approved\nRide Options Confirmed| DRV_RDY["Driver Ready\nfor Duty"]
-        OA_ACT --> DRV_RDY
+    subgraph CATALOG["0. Seed & Superadmin Setup (Medellin Launch)"]
+        SEED["Deploy Seed\nSuperadmin (.env), Taxi Category,\n12 Editable Checklists,\nInRedi Taxi (on) & Taxi XL (off)"] --> CFG["Superadmin Setup Tabs\n- Vehicle Categories & Checklists\n- Vehicle Types (EV / Seats)\n- Cities (OSM Search + Test Addresses)\n- Fares (Versioned, Toll Mode, Fixed Prices)"]
+        CFG --> READY_CITY["Medellin Active\nOutside Places (e.g. JMC Airport)\nStart Off (Toggleable)"]
     end
 
-    subgraph BOOKING["2. Quote, Booking & Payment Hold"]
-        Q_REQ["Rider: Set Pickup & Dropoff\n(Same Active City: BOG/MED/CLO)"] --> FARE_CALC["Server Fare Engine\nGoogle Routes + Code Constants\n(TAXI_METER / PRIVATE_SIMPLE)\n5-min Signed Quote Token"]
-        FARE_CALC --> RIDER_SEL["Choose Rider & Payment\nMe / Guest / Teen\nCash or Saved Card"]
-        RIDER_SEL -->|Teen Ride| TEEN_APP["Adult Approves in 3 min\nwith Adult's Card"]
-        TEEN_APP -->|Approved| PAY_CHK
-        RIDER_SEL -->|Self or Guest| PAY_CHK{"Payment Method?"}
-        PAY_CHK -->|Card| WOMPI_HOLD["Wompi Card Hold\n(Blocks if Unpaid Fare\nor Card Blocked)"]
-        PAY_CHK -->|Cash / Nequi / Transfer| DISPATCH
-        WOMPI_HOLD -->|Hold Authorized| DISPATCH
+    subgraph ONBOARDING["1. Onboarding & Whole-Revision Reviews"]
+        CONTACT["Public Contact Form\n(Web - No Sign-In)\nCompany or General Inquiry"] --> SA_ORG["Superadmin Calls & Enters Details\nCreate & Activate\n(DRAFT -> APPROVED)\nEmails Temporary Password"]
+        SA_ORG --> OA_FIRST["Org Admin First Sign-In\nSets New Password + Accepts Terms\nEnters Fleet Drivers & Vehicles\n(Multi-Driver per Vehicle)"]
+        DRV_APP["Direct Driver Self-Applies\n+ Registers Own Vehicle\n(or Change Taxi)"] --> SA_REV["Superadmin Whole-Revision Review\nSeparate Driver & Vehicle Decisions\nDRAFT -> PENDING -> APPROVED / REJECTED\n(Payout Account Reviewed Separately)"]
+        OA_FIRST --> SA_REV
+        SA_REV --> DRV_RDY["Driver Ready for Duty\n(1 Driver On Duty per Vehicle)"]
     end
 
-    subgraph DISPATCH["3. 3-Wave Dispatch (Server + Redis GEO)"]
+    subgraph BOOKING["2. Quote, Payment Eligibility & Booking"]
+        Q_REQ["Rider: Pins + Optional Filters\n(Vehicle Type, Min Rating)\nInside Active City / Allowed Place"] --> FARE_CALC["Server Fare Engine\nGoogle Routes (1 Call per Mode)\nCITY_STEPS / DISTANCE_TIME / FIXED\n5-min Signed Quote Token + Toll Notice"]
+        FARE_CALC --> RIDER_SEL["Choose Rider & Payment\nMe or Consenting Adult Family Member\nCash (if Category Allows) / Card / Nequi\nAccept ACTUAL Tolls if Required"]
+        RIDER_SEL --> DEBT_CHK{"Card / Nequi with\nPrior UNPAID Fare?"}
+        DEBT_CHK -->|Yes| SETTLE_OLD["Confirm & Pay Old Debt First\n(Oldest First; 20s Timeout Offers\nCash if Category Allows)"]
+        SETTLE_OLD -->|Paid| DISPATCH
+        DEBT_CHK -->|No / Cash Eligible| DISPATCH["Create Booking (Idempotency-Key)\nNo Pre-Auth Hold — Immediate Search"]
+    end
+
+    subgraph DISPATCH["3. 3-Wave Dispatch (worker-dispatch + Redis GEO)"]
         W1["Wave 1: 0-15s\nUp to 5 drivers <= 1.5 km"] --> W2["Wave 2: 15-30s\nUp to 5 drivers <= 3.5 km"]
         W2 --> W3["Wave 3: 30-45s\nUp to 5 drivers <= 6.0 km"]
-        W3 -->|No Winner in 45s| RETRY["Retry Available (30s)\nor Cancel"]
-        W1 & W2 & W3 -->|First Valid Accept| ASSIGNED["Driver Assigned\n4-digit PIN Generated\n(SMS PIN to Guest if Guest)"]
+        W3 -->|No Winner in 45s| RETRY["Retry Available (30s)\nor Close as NO_DRIVER"]
+        W1 & W2 & W3 -->|Locked First Accept Wins| ASSIGNED["Driver Assigned\n4-digit PIN + Live-Map Link /t/{token}\nBooker Shares Trip (No SMS from Inredi)"]
     end
 
-    subgraph TRIP["4. Trip Execution & Safety"]
-        ASSIGNED --> ARR["Driver Arrived (<= 150m)\n5-min No-Show Timer"]
-        ARR -->|Valid 4-digit PIN| IN_PROG["Trip In Progress\nLive GPS (4s) + Chat\nStuck Trip Monitor"]
-        ARR -->|5 min elapsed| NOSHOW["NO_SHOW (Fare COP 0)"]
-        IN_PROG -->|SOS Button| SOS_FLOW["SOS Case Opened\nCall 123 + Alert Contacts\n+ Superadmin Sound Alert"]
-        IN_PROG -->|End / Early End| END_TRIP["Trip Ended\nNormal: Locked Fare\nEarly: Re-priced <= Quote\nSafety: COP 0 + Ticket"]
+    subgraph TRIP["4. Trip Execution, Tolls & Safety"]
+        ASSIGNED --> ARR["Driver Arrived (<= 150 m, acc <= 50 m)\n5-min No-Show Timer"]
+        ARR -->|Valid 4-digit PIN| IN_PROG["Trip In Progress\nLive GPS (4s) + Route Saved (15s, 90d)\nPer-Driver Chat + Stuck Monitor"]
+        ARR -->|5 min elapsed| NOSHOW["NO_SHOW (COP 0)"]
+        IN_PROG -->|Parked - ACTUAL Mode| TOLL_ADD["Driver Adds Toll + Clean Receipt Photo\nBooker Notified (Can Dispute)"]
+        IN_PROG -->|SOS Button| SOS_FLOW["SOS Alert (outbox_events)\nCall 123 + Customer Contact SMS\n+ Superadmin Live Sound & Email"]
+        IN_PROG --> END_TRIP["Preview & Commit End Trip (end_token)\nNormal: Locked Base + Eligible Tolls\nEarly: Re-priced <= Quote (or REVIEW)\nSafety: COP 0 + Ticket"]
     end
 
-    subgraph MONEY["5. Settlement, Split & Payouts"]
-        END_TRIP -->|Card Ride| CAPTURE["Wompi Capture\n(or Direct Charge / Link)\nAvailable after 48h"]
-        END_TRIP -->|Cash Ride| CASH_CONF["Driver Confirms Cash\n15% Commission -> Dues\n(Shortfall -> Ticket)"]
-        CAPTURE --> SPLIT["85% Driver / Org Earning\n15% Inredi (incl. 19% IVA)"]
-        CASH_CONF --> DUES["Dues Netted at Payout\nor 7-day Payment Link\n(>7d or >100k Blocks Duty)"]
-        SPLIT --> PAYOUT["Scheduled Wompi Payouts\n(Min COP 20,000)\nDirect: Mon 09:00\nFleet Org: 1st Bus. Day 09:00"]
+    subgraph MONEY["5. Async Settlement, Guarantee, Dues & Payouts"]
+        END_TRIP -->|Card / Nequi| OUTBOX_CHG["Outbox CHARGE_PAYMENT -> Worker\n1 Attempt After Drop-Off (Mock / Wompi)\nUNKNOWN Reconciled Every 5 min"]
+        OUTBOX_CHG -->|PAID| SPLIT["85% Fare + 100% Digital Tolls\n(Available After 48 h)\n15% Commission (incl. 19% IVA)"]
+        OUTBOX_CHG -->|UNPAID| GUAR["Reminders Days 1, 3, 6\nDay 7 Guarantee Check\n(If PIN + Valid Trip -> Credit Once)"]
+        END_TRIP -->|Cash| CASH_CONF["Confirm Cash Total\n(PENDING Allowed for ACTUAL/Early;\n30-min Follow-Up Ticket)"]
+        CASH_CONF -->|FULL| DUES["15% Commission on Base Fare\n-> Open Dues (No Tolls)\nOffset Oldest First or In-App Pay Dues"]
+        CASH_CONF -->|SHORT / REFUSED / DISPUTED| TKT["Support Ticket (No Dues Yet)"]
+        SPLIT --> PAYOUT["Daily Payout Run (09:00 Bogota)\nDirect: Mon (Bank / Nequi)\nOrg: 1st Weekday (Bank Only)\nMin COP 20,000 + 48 h Account Hold"]
         DUES --> PAYOUT
-        END_TRIP --> POST["Ratings (7 days)\nSupport Tickets & Refunds"]
+        GUAR --> PAYOUT
+        END_TRIP --> POST["Ratings (7d + Tags) + Chat Tickets\nFinance: Manual Refunds & Disputes"]
     end
 
     CA --> Q_REQ
-    CA --> TEEN_APP
     CA --> SOS_FLOW
     DA --> DRV_APP
     DA --> DRV_RDY
+    DA --> TOLL_ADD
     DA --> END_TRIP
-    OA --> ORG_REQ
-    OA --> OA_ACT
+    OA --> OA_FIRST
+    SA --> CFG
+    SA --> SA_ORG
     SA --> SA_REV
     SA --> SOS_FLOW
     SA --> POST
@@ -69,6 +77,6 @@ flowchart TB
     classDef success fill:#047857,stroke:#065f46,color:#ffffff;
     classDef alert fill:#b91c1c,stroke:#991b1b,color:#ffffff;
     class CA,DA,OA,SA iface;
-    class PAY_CHK gate;
-    class ASSIGNED,PAYOUT success;
+    class DEBT_CHK gate;
+    class ASSIGNED,PAYOUT,READY_CITY success;
     class SOS_FLOW,NOSHOW alert;
