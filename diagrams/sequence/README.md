@@ -40,198 +40,216 @@ sequenceDiagram
     autonumber
     title Inredi Phase 1 — Full End-to-End Product Flow
 
-    actor SA as Superadmin
-    actor OA as Org Admin
-    actor D as Driver (Direct / Fleet)
-    actor C as Customer / Adult
-    actor T as Teen (14-17) / Guest
-    participant API as Inredi Backend (REST + WS)
-    participant DB as PostgreSQL + PostGIS
-    participant R as Redis (GEO / OTP / WS)
-    participant W as Celery Worker / Beat
-    participant GM as Google Routes
-    participant TW as Twilio (SMS)
-    participant PUSH as FCM / APNs
-    participant WP as Wompi Gateway
+    actor Superadmin as Superadmin
+    actor OrgAdmin as Organization Admin
+    actor Driver as Driver (Direct / Fleet)
+    actor Customer as Customer / Adult
+    actor Teen as Teen (14-17) / Guest
+    participant Backend as Inredi Backend (REST + WebSocket)
+    participant Database as PostgreSQL + PostGIS
+    participant Redis as Redis (Geospatial / OTP / WebSocket)
+    participant Celery as Celery Worker / Beat
+    participant GoogleRoutes as Google Routes
+    participant Twilio as Twilio (SMS)
+    participant PushService as Push Notifications (FCM / APNs)
+    participant Wompi as Wompi Gateway
 
+    %% =========================================================
+    %% PHASE 1: BOOTSTRAP & ONBOARDING
+    %% =========================================================
     rect rgb(235, 245, 255)
-        Note over SA, WP: Phase 1 — Bootstrap Seed & Onboarding Reviews
-        W->>DB: alembic upgrade head & python -m app.cli seed
-        Note right of DB: Seeds Superadmin (.env), vehicle_categories,<br/>ride_options (TAXI on, GO/XL/MOTO off), cities (BOG/MED/CLO)
+        Note over Superadmin, Wompi: Phase 1 — Bootstrap Seed & Onboarding Reviews
+        Celery->>Database: alembic upgrade head & python -m app.cli seed
+        Note right of Database: Seeds Superadmin (.env), vehicle_categories,<br/>ride_options (TAXI on, GO/XL/MOTO off), cities (Bogotá/Medellín/Cali)
 
-        OA->>API: POST /organizations (company, admin, bank, docs)
-        API->>DB: Insert organization (PENDING) & admin (inactive)
-        API->>PUSH: Notify SA (REVIEW_WAITING)
-        SA->>API: PATCH /organizations/{id} (APPROVED, doc dates, bank)
-        API->>DB: Activate organization & org admin + superadmin_logs
-        API->>PUSH: Notify OA (REVIEW_RESULT)
+        OrgAdmin->>Backend: POST /organizations (company, admin, bank, documents)
+        Backend->>Database: Insert organization (PENDING) & admin (inactive)
+        Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
+        Superadmin->>Backend: PATCH /organizations/{id} (APPROVED, doc dates, bank)
+        Backend->>Database: Activate organization & organization admin + superadmin_logs
+        Backend->>PushService: Notify Org Admin (REVIEW_RESULT)
 
         alt Fleet Driver
-            OA->>API: POST /drivers (phone, ID, category)
-            API->>DB: Insert driver (INVITED) + admin_logs
-            API->>TW: Send invite SMS
+            OrgAdmin->>Backend: POST /drivers (phone, ID, category)
+            Backend->>Database: Insert driver (INVITED) + admin_logs
+            Backend->>Twilio: Send invite SMS
         end
 
-        D->>API: POST /auth/otp + /auth/otp/verify (SMS OTP)
-        API->>TW: Send 6-digit code (stored in Redis)
-        API-->>D: JWT access (15m) + refresh (30d)
-        D->>API: PATCH /me (personal data, licence, docs, submit=true)
-        D->>API: POST /vehicles (plate, docs, ownership — or OA for fleet)
-        API->>DB: Save driver & vehicle (PENDING) + suggested ride options
-        SA->>API: PATCH /drivers/{id} & PATCH /vehicles/{id} (APPROVED, valid_until, ride_option_codes)
-        API->>DB: Mark APPROVED + superadmin_logs
-        OA->>API: PUT /vehicles/{id}/driver (direct driver maps own)
-        API->>DB: Insert active drivers_vehicle_map
-        API->>PUSH: Notify D (REVIEW_RESULT)
+        Driver->>Backend: POST /auth/otp + /auth/otp/verify (SMS OTP)
+        Backend->>Twilio: Send 6-digit code (stored in Redis)
+        Backend-->>Driver: JWT access (15 min) + refresh (30 days)
+        Driver->>Backend: PATCH /me (personal data, licence, documents, submit=true)
+        Driver->>Backend: POST /vehicles (plate, documents, ownership — or OA for fleet)
+        Backend->>Database: Save driver & vehicle (PENDING) + suggested ride options
+        Superadmin->>Backend: PATCH /drivers/{id} & PATCH /vehicles/{id} (APPROVED, valid_until, ride_option_codes)
+        Backend->>Database: Mark APPROVED + superadmin_logs
+        OrgAdmin->>Backend: PUT /vehicles/{id}/driver (direct driver maps own)
+        Backend->>Database: Insert active drivers_vehicle_map
+        Backend->>PushService: Notify Driver (REVIEW_RESULT)
     end
 
+    %% =========================================================
+    %% PHASE 2: DRIVER GOES ON DUTY
+    %% =========================================================
     rect rgb(235, 255, 240)
-        Note over D, R: Phase 2 — Driver Duty Gate & Live GPS
-        D->>API: POST /realtime/ticket & WS auth
-        API->>R: Issue & consume 60s single-use ticket
-        API-->>D: WS ready (heartbeat 20s)
-        D->>API: PUT /driver/duty {on_duty: true, lat, lng}
-        API->>DB: Check all 13 blockers (docs, approvals, map, dues, city)
-        API->>R: Add driver to GEO index (active city)
-        API-->>D: 200 OK (on_duty: true) + WS driver.duty.changed
-        loop Every 10s on duty (4s on trip)
-            D->>API: WS driver.location {lat, lng, accuracy_m}
-            API->>R: Update GEO position
+        Note over Driver, Redis: Phase 2 — Driver Duty Gate & Live GPS
+        Driver->>Backend: POST /realtime/ticket & WebSocket auth
+        Backend->>Redis: Issue & consume 60 sec single-use ticket
+        Backend-->>Driver: WebSocket ready (heartbeat 20 sec)
+        Driver->>Backend: PUT /driver/duty {on_duty: true, lat, lng}
+        Backend->>Database: Check all 13 blockers (documents, approvals, map, dues, city)
+        Backend->>Redis: Add driver to GEO index (active city)
+        Backend-->>Driver: 200 OK (on_duty: true) + WebSocket driver.duty.changed
+        loop Every 10 sec on duty (4 sec on trip)
+            Driver->>Backend: WebSocket driver.location {lat, lng, accuracy_m}
+            Backend->>Redis: Update GEO position
         end
     end
 
+    %% =========================================================
+    %% PHASE 3: QUOTE, BOOKING & PAYMENT HOLD
+    %% =========================================================
     rect rgb(255, 248, 230)
-        Note over C, WP: Phase 3 — Quote, Booking & Card Hold
-        C->>API: POST /auth/otp & /auth/otp/verify
-        API-->>C: JWT tokens
-        C->>API: POST /quotes {pickup, dropoff}
-        API->>DB: PostGIS service_area check (same active city)
-        API->>GM: Request route (distance_m, duration_s, static_duration_s)
-        GM-->>API: Route metrics
-        API->>API: Price using code constants (TAXI_METER / PRIVATE_SIMPLE)
-        API-->>C: Fixed fares + 5-min signed quote_token
+        Note over Customer, Wompi: Phase 3 — Quote, Booking & Card Hold
+        Customer->>Backend: POST /auth/otp & /auth/otp/verify
+        Backend-->>Customer: JWT tokens
+        Customer->>Backend: POST /quotes {pickup, dropoff}
+        Backend->>Database: PostGIS service_area check (same active city)
+        Backend->>GoogleRoutes: Request route (distance_m, duration_s, static_duration_s)
+        GoogleRoutes-->>Backend: Route metrics
+        Backend->>Backend: Price using code constants (TAXI_METER / PRIVATE_SIMPLE)
+        Backend-->>Customer: Fixed fares + 5-minute signed quote_token
 
-        C->>API: POST /bookings {quote_token, rider_type, payment_method}
-        API->>DB: Verify token, no unpaid fare, unique live booking index
+        Customer->>Backend: POST /bookings {quote_token, rider_type, payment_method}
+        Backend->>Database: Verify token, no unpaid fare, unique live booking index
 
         opt rider_type == TEEN (Approved family_members link)
-            API->>DB: Status = PENDING_APPROVAL (3-min expiry)
-            API->>PUSH: Notify Adult (GUARDIAN_APPROVAL_REQUEST)
-            API->>TW: SMS Adult approval request
-            C->>API: POST /bookings/{id}/approval {approve: true, payment_source_id}
-            API->>DB: guardian_approval_status = APPROVED
+            Backend->>Database: Status = PENDING_APPROVAL (3-minute expiry)
+            Backend->>PushService: Notify Adult (GUARDIAN_APPROVAL_REQUEST)
+            Backend->>Twilio: SMS Adult approval request
+            Customer->>Backend: POST /bookings/{id}/approval {approve: true, payment_source_id}
+            Backend->>Database: guardian_approval_status = APPROVED
         end
 
         alt payment_method == CARD
-            API->>DB: Status = PAYMENT_PENDING
-            API->>WP: Place pre-auth hold for quoted_fare_minor
-            WP-->>API: Hold AUTHORIZED (or POST /webhooks/wompi)
-            API->>DB: payments.status = AUTHORIZED, booking = SEARCHING
+            Backend->>Database: Status = PAYMENT_PENDING
+            Backend->>Wompi: Place pre-auth hold for quoted_fare_minor
+            Wompi-->>Backend: Hold AUTHORIZED (or POST /webhooks/wompi)
+            Backend->>Database: payments.status = AUTHORIZED, booking = SEARCHING
         else payment_method == CASH
-            API->>DB: booking.status = SEARCHING (no payments row)
+            Backend->>Database: booking.status = SEARCHING (no payments row)
         end
     end
 
+    %% =========================================================
+    %% PHASE 4: 3-WAVE DISPATCH
+    %% =========================================================
     rect rgb(245, 238, 255)
-        Note over D, WP: Phase 4 — 3-Wave Dispatch (45s total)
-        loop Wave 1 (1.5km, 0-15s) -> Wave 2 (3.5km, 15-30s) -> Wave 3 (6km, 30-45s)
-            W->>R: GEOSEARCH up to 5 eligible drivers in radius
-            W->>DB: Insert booking_offers (OPEN, expires_at = +15s)
-            W-->>D: WS offer.created + Push
+        Note over Driver, Wompi: Phase 4 — 3-Wave Dispatch (45 sec total)
+        loop Wave 1 (1.5 km, 0-15 sec) -> Wave 2 (3.5 km, 15-30 sec) -> Wave 3 (6 km, 30-45 sec)
+            Celery->>Redis: GEOSEARCH up to 5 eligible drivers in radius
+            Celery->>Database: Insert booking_offers (OPEN, expires_at = +15 sec)
+            Celery-->>Driver: WebSocket offer.created + Push Notification
         end
 
         alt First Driver Accepts
-            D->>API: PATCH /offers/{id} {status: ACCEPTED}
-            API->>DB: Unique index one_winner -> ASSIGNED, 4-digit PIN,<br/>freeze organization_id, close sibling offers (TAKEN)
-            API-->>D: WS booking.changed (ASSIGNED)
-            API-->>C: WS booking.changed (ASSIGNED + PIN) + Push
+            Driver->>Backend: PATCH /offers/{id} {status: ACCEPTED}
+            Backend->>Database: Unique index one_winner -> ASSIGNED, 4-digit PIN,<br/>freeze organization_id, close sibling offers (TAKEN)
+            Backend-->>Driver: WebSocket booking.changed (ASSIGNED)
+            Backend-->>Customer: WebSocket booking.changed (ASSIGNED + PIN) + Push Notification
             opt rider_type == GUEST
-                API->>TW: SMS guest driver name, plate & 4-digit PIN
+                Backend->>Twilio: SMS guest driver name, plate & 4-digit PIN
             end
             opt rider_type == TEEN
-                API->>PUSH: Notify Adult (TEEN_TRIP_UPDATE)
+                Backend->>PushService: Notify Adult (TEEN_TRIP_UPDATE)
             end
-        else No Winner in 45s
-            W->>DB: booking.status = RETRY_AVAILABLE (30s window)
-            C->>API: POST /bookings/{id}/retry (or timeout -> NO_DRIVER + void hold)
+        else No Winner in 45 sec
+            Celery->>Database: booking.status = RETRY_AVAILABLE (30 sec window)
+            Customer->>Backend: POST /bookings/{id}/retry (or timeout -> NO_DRIVER + void hold)
         end
     end
 
+    %% =========================================================
+    %% PHASE 5: TRIP EXECUTION & SAFETY
+    %% =========================================================
     rect rgb(255, 238, 238)
-        Note over D, PUSH: Phase 5 — Pickup, PIN, Live Trip, Chat & SOS
-        D->>API: POST /bookings/{id}/status {ARRIVED} (<= 150m, acc <= 50m)
-        API->>DB: Status = ARRIVED, start 5-min no-show timer
-        API->>PUSH: Notify C (DRIVER_ARRIVED)
+        Note over Driver, PushService: Phase 5 — Pickup, PIN, Live Trip, Chat & SOS
+        Driver->>Backend: POST /bookings/{id}/status {ARRIVED} (<= 150 m, accuracy <= 50 m)
+        Backend->>Database: Status = ARRIVED, start 5-minute no-show timer
+        Backend->>PushService: Notify Customer (DRIVER_ARRIVED)
 
         alt No Rider after 5 min
-            D->>API: POST /bookings/{id}/status {NO_SHOW}
-            API->>DB: Status = NO_SHOW, final_fare_minor = 0
+            Driver->>Backend: POST /bookings/{id}/status {NO_SHOW}
+            Backend->>Database: Status = NO_SHOW, final_fare_minor = 0
             opt CARD booking
-                API->>WP: Void card hold
+                Backend->>Wompi: Void card hold
             end
         else Rider Shares 4-Digit PIN
-            D->>API: POST /bookings/{id}/status {IN_PROGRESS, pin}
-            API->>DB: Verify PIN (5 wrong -> 1 min lock) -> IN_PROGRESS
-            API-->>C: WS booking.changed (IN_PROGRESS)
+            Driver->>Backend: POST /bookings/{id}/status {IN_PROGRESS, pin}
+            Backend->>Database: Verify PIN (5 wrong -> 1-minute lock) -> IN_PROGRESS
+            Backend-->>Customer: WebSocket booking.changed (IN_PROGRESS)
             par Live Tracking & Chat
-                D->>API: WS driver.location (every 4s)
-                API-->>C: WS booking.location
+                Driver->>Backend: WebSocket driver.location (every 4 sec)
+                Backend-->>Customer: WebSocket booking.location
             and Trip Chat
-                C->>API: POST /bookings/{id}/messages {body}
-                API-->>D: WS message.created
+                Customer->>Backend: POST /bookings/{id}/messages {body}
+                Backend-->>Driver: WebSocket message.created
             and Optional SOS Emergency
-                C->>API: POST /sos {booking_id, lat, lng}
-                API->>DB: Insert sos_cases (OPEN)
-                API-->>SA: WS sos.changed (live sound alert)
-                API->>TW: Alert emergency contacts (app dials 123)
+                Customer->>Backend: POST /sos {booking_id, lat, lng}
+                Backend->>Database: Insert sos_cases (OPEN)
+                Backend-->>Superadmin: WebSocket sos.changed (live sound alert)
+                Backend->>Twilio: Alert emergency contacts (app dials 123)
             end
-            D->>API: POST /bookings/{id}/status {COMPLETED | ENDED_EARLY, cash?}
-            API->>DB: Finalize fare (locked / re-priced <= quote / COP 0 safety)<br/>Save commission_minor (15%) & commission_iva_minor (19% inside 15%)
-            API-->>C: WS booking.changed (receipt) + Push (TRIP_ENDED)
+            Driver->>Backend: POST /bookings/{id}/status {COMPLETED | ENDED_EARLY, cash?}
+            Backend->>Database: Finalize fare (locked / re-priced <= quote / COP 0 safety)<br/>Save commission_minor (15%) & commission_iva_minor (19% inside 15%)
+            Backend-->>Customer: WebSocket booking.changed (receipt) + Push Notification (TRIP_ENDED)
         end
     end
 
+    %% =========================================================
+    %% PHASE 6: SETTLEMENT, RATINGS, REFUNDS & PAYOUTS
+    %% =========================================================
     rect rgb(235, 250, 245)
-        Note over SA, WP: Phase 6 — Settlement, Split, Support & Scheduled Payouts
+        Note over Superadmin, Wompi: Phase 6 — Settlement, Split, Support & Scheduled Payouts
         alt CARD Ride
-            API->>WP: Capture hold (or partial / capture+refund / direct charge)
-            WP-->>API: CAPTURED (or webhook POST /webhooks/wompi)
+            Backend->>Wompi: Capture hold (or partial / capture+refund / direct charge)
+            Wompi-->>Backend: CAPTURED (or webhook POST /webhooks/wompi)
             alt Capture & Direct Charge Failed
-                API->>DB: payment = UNPAID, create 7-day Wompi link
-                API->>PUSH: Notify C (FARE_UNPAID — blocks new bookings)
+                Backend->>Database: payment = UNPAID, create 7-day Wompi link
+                Backend->>PushService: Notify Customer (FARE_UNPAID — blocks new bookings)
             else Captured
-                API->>DB: Insert earnings (CARD_FARE, 85%, PENDING, available_at = +48h)
+                Backend->>Database: Insert earnings (CARD_FARE, 85%, PENDING, available_at = +48 hours)
             end
         else CASH Ride
             alt cash.status == FULL
-                API->>DB: Insert dues (15%, OPEN)
+                Backend->>Database: Insert dues (15%, OPEN)
             else SHORT / REFUSED / DISPUTED
-                API->>DB: Auto-open support_tickets (CASH_SHORTFALL, no dues yet)
+                Backend->>Database: Auto-open support_tickets (CASH_SHORTFALL, no dues yet)
             end
         end
 
         par Ratings (within 7 days)
-            C->>API: POST /bookings/{id}/ratings {stars, comment}
-            D->>API: POST /bookings/{id}/ratings {stars, comment}
-            API->>DB: Update rating_avg & rating_count
+            Customer->>Backend: POST /bookings/{id}/ratings {stars, comment}
+            Driver->>Backend: POST /bookings/{id}/ratings {stars, comment}
+            Backend->>Database: Update rating_avg & rating_count
         and Optional Card Refund
-            C->>API: POST /support-tickets {REFUND_REQUEST}
-            SA->>API: PATCH /support-tickets/{id} {refund_minor}
-            API->>WP: Issue refund to card
-            API->>DB: Insert refunds + negative earnings (REFUND_SHARE 85%)
-            API->>PUSH: Notify C (REFUND_ISSUED)
+            Customer->>Backend: POST /support-tickets {REFUND_REQUEST}
+            Superadmin->>Backend: PATCH /support-tickets/{id} {refund_minor}
+            Backend->>Wompi: Issue refund to card
+            Backend->>Database: Insert refunds + negative earnings (REFUND_SHARE 85%)
+            Backend->>PushService: Notify Customer (REFUND_ISSUED)
         end
 
-        W->>DB: Scheduled Payout Run (Direct: Mon 09:00 | Org: 1st bus. day 09:00)
-        Note right of W: Verify bank APPROVED (+48h since change)<br/>Net AVAILABLE earnings - OPEN dues
+        Celery->>Database: Scheduled Payout Run (Direct: Mon 09:00 | Organization: 1st business day 09:00)
+        Note right of Celery: Verify bank APPROVED (+48 hours since change)<br/>Net AVAILABLE earnings - OPEN dues
         alt Net >= COP 20,000 & Wompi Balance OK
-            W->>WP: Submit payout transfer
-            WP-->>API: POST /webhooks/wompi (payout PAID)
-            API->>DB: Update payouts=PAID, earnings=PAID, dues=NETTED
-            API->>PUSH: Notify D / OA (PAYOUT_PAID)
+            Celery->>Wompi: Submit payout transfer
+            Wompi-->>Backend: POST /webhooks/wompi (payout PAID)
+            Backend->>Database: Update payouts=PAID, earnings=PAID, dues=NETTED
+            Backend->>PushService: Notify Driver / OA (PAYOUT_PAID)
         else Remaining Dues > 0
-            W->>WP: Create 7-day Wompi dues link
-            W->>PUSH: Notify D / OA (DUES_LINK)
+            Celery->>Wompi: Create 7-day Wompi dues link
+            Celery->>PushService: Notify Driver / OA (DUES_LINK)
         end
     end
 ```

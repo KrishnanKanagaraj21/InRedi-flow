@@ -2,51 +2,51 @@ sequenceDiagram
     autonumber
     title Inredi Phase 1 — Onboarding & Verification (Organizations, Drivers & Vehicles)
 
-    actor OA as Org Admin (Fleet Company)
-    actor D as Driver (Direct / Fleet)
-    actor SA as Superadmin
-    participant API as FastAPI Backend (/api/v1)
-    participant DB as PostgreSQL
-    participant TW as Twilio (SMS)
-    participant PUSH as FCM / APNs
+    actor OrgAdmin as Organization Admin (Fleet Company)
+    actor Driver as Driver (Direct / Fleet)
+    actor Superadmin as Superadmin
+    participant Backend as FastAPI Backend (/api/v1)
+    participant Database as PostgreSQL
+    participant Twilio as Twilio (SMS)
+    participant PushService as Push Notifications (FCM / APNs)
 
     %% =========================================================
     %% 1. BOOTSTRAP SEED
     %% =========================================================
     rect rgb(240, 240, 245)
-        Note over SA, DB: 1. Deploy Bootstrap Seed (Idempotent)
-        API->>DB: alembic upgrade head && python -m app.cli seed
-        DB-->>DB: 1. First SUPERADMIN from .env (only if email missing)<br/>2. vehicle_categories (TAXI, PRIVATE_CAR, MOTORCYCLE — MOTOCARRO off)<br/>3. ride_options (TAXI, GO, XL, MOTO)<br/>4. cities (BOG 11001, MED 05001, CLO 76001 — TAXI on only)
-        API->>DB: Insert superadmin_logs (SEED_APPLIED)
+        Note over Superadmin, Database: 1. Deploy Bootstrap Seed (Idempotent)
+        Backend->>Database: alembic upgrade head && python -m app.cli seed
+        Database-->>Database: 1. First SUPERADMIN from .env (only if email missing)<br/>2. vehicle_categories (TAXI, PRIVATE_CAR, MOTORCYCLE — MOTOCARRO off)<br/>3. ride_options (TAXI, GO, XL, MOTO)<br/>4. cities (Bogotá 11001, Medellín 05001, Cali 76001 — TAXI on only)
+        Backend->>Database: Insert superadmin_logs (SEED_APPLIED)
     end
 
     %% =========================================================
     %% 2. ORGANIZATION REQUEST & REVIEW
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over OA, PUSH: 2. Fleet Organization Onboarding (Public Request Form)
-        OA->>API: POST /uploads (RUT, Chamber <=30d, Rep ID, Bank Cert <=30d,<br/>Taxi also: Transport Auth, Liability Insurance)
-        OA->>API: POST /organizations (company, NIT, rep, admin, bank, docs[])
-        API->>DB: Insert organizations (status=PENDING, bank_status=PENDING)
-        API->>DB: Insert admins (role=ORG_ADMIN, is_active=false, bcrypt hash)
-        API->>DB: Insert documents (linked to organization_id)
-        API->>PUSH: Notify SA (REVIEW_WAITING)
-        API-->>OA: 201 Created ("We will review your request")
+        Note over OrgAdmin, PushService: 2. Fleet Organization Onboarding (Public Request Form)
+        OrgAdmin->>Backend: POST /uploads (RUT, Chamber <=30 days, Rep ID, Bank Certificate <=30 days,<br/>Taxi also: Transport Authorization, Liability Insurance)
+        OrgAdmin->>Backend: POST /organizations (company, NIT, representative, admin, bank, documents[])
+        Backend->>Database: Insert organizations (status=PENDING, bank_status=PENDING)
+        Backend->>Database: Insert admins (role=ORG_ADMIN, is_active=false, bcrypt hash)
+        Backend->>Database: Insert documents (linked to organization_id)
+        Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
+        Backend-->>OrgAdmin: 201 Created ("We will review your request")
 
-        SA->>API: GET /organizations?status=PENDING
-        SA->>API: GET /organizations/{id} (5-min signed doc URLs)
-        Note right of SA: Verify NIT match across RUT/Chamber/Bank,<br/>rep ID match, taxi authorization & city
-        SA->>API: PATCH /organizations/{id} {status, review_note, bank_status, documents[{id, valid_until}]}
+        Superadmin->>Backend: GET /organizations?status=PENDING
+        Superadmin->>Backend: GET /organizations/{id} (5-minute signed doc URLs)
+        Note right of Superadmin: Verify NIT match across RUT/Chamber/Bank,<br/>representative ID match, taxi authorization & city
+        Superadmin->>Backend: PATCH /organizations/{id} {status, review_note, bank_status, documents[{id, valid_until}]}
         alt ON_HOLD
-            API->>DB: Set status=ON_HOLD + superadmin_logs (REVIEW_DECISION)
-            API->>PUSH: Notify OA (REVIEW_RESULT with note)
-            OA->>API: Correct docs/fields & resubmit -> PENDING
+            Backend->>Database: Set status=ON_HOLD + superadmin_logs (REVIEW_DECISION)
+            Backend->>PushService: Notify Org Admin (REVIEW_RESULT with note)
+            OrgAdmin->>Backend: Correct documents/fields & resubmit -> PENDING
         else REJECTED
-            API->>DB: Set status=REJECTED (final) + superadmin_logs
-            API->>PUSH: Notify OA (REVIEW_RESULT)
+            Backend->>Database: Set status=REJECTED (final) + superadmin_logs
+            Backend->>PushService: Notify Org Admin (REVIEW_RESULT)
         else APPROVED
-            API->>DB: Set org APPROVED, bank_status APPROVED,<br/>admins.is_active = true + superadmin_logs
-            API->>PUSH: Notify OA (REVIEW_RESULT)
+            Backend->>Database: Set organization APPROVED, bank_status APPROVED,<br/>admins.is_active = true + superadmin_logs
+            Backend->>PushService: Notify Org Admin (REVIEW_RESULT)
         end
     end
 
@@ -54,30 +54,30 @@ sequenceDiagram
     %% 3. FLEET DRIVER INVITE & DIRECT DRIVER APPLICATION
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over OA, PUSH: 3. Driver Onboarding (Direct Self-Apply vs Fleet Invited)
+        Note over OrgAdmin, PushService: 3. Driver Onboarding (Direct Self-Apply vs Fleet Invited)
         alt Fleet Driver (Added by Approved Organization)
-            OA->>API: POST /drivers {first_names, last_names, phone, id_type, id_number, vehicle_category_id}
-            API->>DB: Insert drivers (type=FLEET, status=INVITED, organization_id)
-            API->>DB: Insert admin_logs (DRIVER_ADDED)
-            API->>TW: Send invite SMS to driver phone
-            D->>API: POST /auth/otp + /auth/otp/verify
-            Note right of API: Existing INVITED record found by phone
-            D->>API: PATCH /me (personal data, gender, address, licence, docs[],<br/>taxi control card if TAXI, submit=true — NO payout account)
+            OrgAdmin->>Backend: POST /drivers {first_names, last_names, phone, id_type, id_number, vehicle_category_id}
+            Backend->>Database: Insert drivers (type=FLEET, status=INVITED, organization_id)
+            Backend->>Database: Insert admin_logs (DRIVER_ADDED)
+            Backend->>Twilio: Send invite SMS to driver phone
+            Driver->>Backend: POST /auth/otp + /auth/otp/verify
+            Note right of Backend: Existing INVITED record found by phone
+            Driver->>Backend: PATCH /me (personal data, gender, address, licence, documents[],<br/>taxi control card if TAXI, submit=true — NO payout account)
         else Direct (Independent) Driver
-            D->>API: POST /auth/otp + /auth/otp/verify
-            D->>API: GET /catalog (active cities, categories, required docs, licences)
-            D->>API: PATCH /me (city, fixed vehicle_category_id, personal data, gender,<br/>ID front/back, selfie, licence, control card if TAXI,<br/>optional bank/Nequi/DaviPlata + cert, submit=true)
+            Driver->>Backend: POST /auth/otp + /auth/otp/verify
+            Driver->>Backend: GET /catalog (active cities, categories, required documents, licences)
+            Driver->>Backend: PATCH /me (city, fixed vehicle_category_id, personal data, gender,<br/>ID front/back, selfie, licence, control card if TAXI,<br/>optional bank/Nequi/DaviPlata + certificate, submit=true)
         end
-        API->>DB: Validate licence_category against vehicle_category
+        Backend->>Database: Validate licence_category against vehicle_category
         alt Licence Mismatch
-            API-->>D: 422 LICENCE_CATEGORY_NOT_ACCEPTED
+            Backend-->>Driver: 422 LICENCE_CATEGORY_NOT_ACCEPTED
         else Valid
-            API->>DB: Set drivers.status = PENDING + driver_logs (APPLICATION_SUBMITTED)
-            API->>PUSH: Notify SA (REVIEW_WAITING)
-            SA->>API: PATCH /drivers/{id} {status, review_note, bank_status?, documents[{id, valid_until}]}
-            Note right of SA: Checks selfie vs ID, gender, licence category,<br/>control card (taxi), payout holder = driver
-            API->>DB: Update status (APPROVED / ON_HOLD / REJECTED) + superadmin_logs
-            API->>PUSH: Notify D (and OA if FLEET) -> REVIEW_RESULT
+            Backend->>Database: Set drivers.status = PENDING + driver_logs (APPLICATION_SUBMITTED)
+            Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
+            Superadmin->>Backend: PATCH /drivers/{id} {status, review_note, bank_status?, documents[{id, valid_until}]}
+            Note right of Superadmin: Checks selfie vs ID, gender, licence category,<br/>control card (taxi), payout holder = driver
+            Backend->>Database: Update status (APPROVED / ON_HOLD / REJECTED) + superadmin_logs
+            Backend->>PushService: Notify Driver (and OA if FLEET) -> REVIEW_RESULT
         end
     end
 
@@ -85,28 +85,28 @@ sequenceDiagram
     %% 4. VEHICLE REGISTRATION, RIDE OPTIONS & MAPPING
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over OA, PUSH: 4. Vehicle Registration, Ride Options & Driver Mapping
+        Note over OrgAdmin, PushService: 4. Vehicle Registration, Ride Options & Driver Mapping
         alt Direct Driver Vehicle
-            D->>API: POST /vehicles (plate, city, specs, owned_by, docs[], photos)
+            Driver->>Backend: POST /vehicles (plate, city, specs, owned_by, documents[], photos)
         else Fleet Vehicle
-            OA->>API: POST /vehicles (plate, city, specs, owned_by, docs[], photos)
+            OrgAdmin->>Backend: POST /vehicles (plate, city, specs, owned_by, documents[], photos)
         end
-        Note right of API: Ownership docs by owned_by:<br/>DRIVER/ORG: none | THIRD_PARTY: auth + ID/RUT | LEASING: contract<br/>RTM required if age >= 2y (taxi/moto) or >= 5y (private car)
-        API->>DB: Insert vehicles (status=PENDING) & suggest ride_option_codes:<br/>TAXI->TAXI | PRIVATE_CAR 4+->GO | 6+->GO,XL | MOTO->MOTO
-        API->>DB: Insert admin_logs / driver_logs (VEHICLE_REGISTERED)
-        API->>PUSH: Notify SA (REVIEW_WAITING)
+        Note right of Backend: Ownership documents by owned_by:<br/>DRIVER/ORG: none | THIRD_PARTY: owner authorization + ID/RUT | LEASING: contract<br/>RTM required if age >= 2 years (taxi/moto) or >= 5 years (private car)
+        Backend->>Database: Insert vehicles (status=PENDING) & suggest ride_option_codes:<br/>TAXI->TAXI | PRIVATE_CAR 4+->GO | 6+->GO,XL | MOTO->MOTO
+        Backend->>Database: Insert admin_logs / driver_logs (VEHICLE_REGISTERED)
+        Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
 
-        SA->>API: PATCH /vehicles/{id} {status: APPROVED, ride_option_codes, documents[{id, valid_until}]}
-        API->>DB: Confirm ride_option_codes, store valid_until + superadmin_logs
-        API->>PUSH: Notify owner (REVIEW_RESULT)
+        Superadmin->>Backend: PATCH /vehicles/{id} {status: APPROVED, ride_option_codes, documents[{id, valid_until}]}
+        Backend->>Database: Confirm ride_option_codes, store valid_until + superadmin_logs
+        Backend->>PushService: Notify owner (REVIEW_RESULT)
 
-        OA->>API: PUT /vehicles/{id}/driver {driver_id} (or Direct Driver maps own)
-        API->>DB: Validate both APPROVED, same city & category,<br/>unique indexes map_driver & map_vehicle
-        API->>DB: Insert drivers_vehicle_map (is_active=true) + admin_logs (VEHICLE_MAPPED)
-        API-->>OA: 200 OK
+        OrgAdmin->>Backend: PUT /vehicles/{id}/driver {driver_id} (or Direct Driver maps own)
+        Backend->>Database: Validate both APPROVED, same city & category,<br/>unique indexes map_driver & map_vehicle
+        Backend->>Database: Insert drivers_vehicle_map (is_active=true) + admin_logs (VEHICLE_MAPPED)
+        Backend-->>OrgAdmin: 200 OK
 
         opt Unmap Vehicle (Driver Must Be Off Duty)
-            OA->>API: DELETE /vehicles/{id}/driver
-            API->>DB: Set drivers_vehicle_map is_active=false, ended_at=now()
+            OrgAdmin->>Backend: DELETE /vehicles/{id}/driver
+            Backend->>Database: Set drivers_vehicle_map is_active=false, ended_at=now()
         end
     end

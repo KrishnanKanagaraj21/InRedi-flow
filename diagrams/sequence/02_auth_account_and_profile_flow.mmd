@@ -2,36 +2,36 @@ sequenceDiagram
     autonumber
     title Inredi Phase 1 — Authentication, WebSocket Handshake, Uploads & Account Deletion
 
-    actor U as Customer / Driver
-    actor A as Org Admin / Superadmin
-    participant API as FastAPI Backend (/api/v1)
-    participant WS as WebSocket Service (/ws)
-    participant R as Redis
-    participant DB as PostgreSQL
-    participant S3 as Object Storage
-    participant TW as Twilio (SMS)
-    participant W as Celery Beat (Daily 03:00)
+    actor User as Customer / Driver
+    actor Admin as Organization Admin / Superadmin
+    participant Backend as FastAPI Backend (/api/v1)
+    participant WebSocket as WebSocket Service (/ws)
+    participant Redis as Redis
+    participant Database as PostgreSQL
+    participant Storage as Object Storage
+    participant Twilio as Twilio (SMS)
+    participant Celery as Celery Beat (Daily 03:00)
 
     %% =========================================================
     %% 1. PHONE + SMS OTP SIGN-IN / SIGN-UP
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over U, TW: 1. Customer & Driver Sign-In / Sign-Up (Phone + 6-digit SMS OTP)
-        U->>API: POST /auth/otp {phone, app: CUSTOMER|DRIVER, purpose: SIGN_IN}
-        API->>R: Check rate limit & store 6-digit OTP with TTL
-        API->>TW: Send SMS with 6-digit code
-        TW-->>U: SMS received
-        API-->>U: 200 OK (code sent)
+        Note over User, Twilio: 1. Customer & Driver Sign-In / Sign-Up (Phone + 6-digit SMS OTP)
+        User->>Backend: POST /auth/otp {phone, app: CUSTOMER|DRIVER, purpose: SIGN_IN}
+        Backend->>Redis: Check rate limit & store 6-digit OTP with TTL
+        Backend->>Twilio: Send SMS with 6-digit code
+        Twilio-->>User: SMS received
+        Backend-->>User: 200 OK (code sent)
 
-        U->>API: POST /auth/otp/verify {phone, code, app}
-        API->>R: Verify & consume OTP
+        User->>Backend: POST /auth/otp/verify {phone, code, app}
+        Backend->>Redis: Verify & consume OTP
         alt Invalid or Expired Code
-            API-->>U: 400 / 401 Invalid OTP
+            Backend-->>User: 400 / 401 Invalid OTP
         else Valid Code
-            API->>DB: Find user by phone (or create customer / find INVITED fleet driver)
-            API->>DB: Check is_active & is_deleted
-            API->>DB: Insert customer_logs / driver_logs (SIGNED_IN)
-            API-->>U: 200 OK {access_token (15m), refresh_token (30d), is_new}
+            Backend->>Database: Find user by phone (or create customer / find INVITED fleet driver)
+            Backend->>Database: Check is_active & is_deleted
+            Backend->>Database: Insert customer_logs / driver_logs (SIGNED_IN)
+            Backend-->>User: 200 OK {access_token (15 min), refresh_token (30 days), is_new}
         end
     end
 
@@ -39,73 +39,73 @@ sequenceDiagram
     %% 2. PORTAL SIGN-IN & TOKEN REFRESH
     %% =========================================================
     rect rgb(245, 238, 255)
-        Note over A, DB: 2. Organization & Superadmin Portal Sign-In (Email + Password)
-        A->>API: POST /auth/login {email, password}
-        API->>DB: Load admins row by email
-        API->>API: Verify bcrypt password_hash & is_active == true
-        Note right of API: ORG_ADMIN stays inactive until<br/>organization is APPROVED by Superadmin
+        Note over Admin, Database: 2. Organization & Superadmin Portal Sign-In (Email + Password)
+        Admin->>Backend: POST /auth/login {email, password}
+        Backend->>Database: Load admins row by email
+        Backend->>Backend: Verify bcrypt password_hash & is_active == true
+        Note right of Backend: ORG_ADMIN stays inactive until<br/>organization is APPROVED by Superadmin
         alt Invalid Credentials or Inactive
-            API-->>A: 401 / 403 Unauthorized
+            Backend-->>Admin: 401 / 403 Unauthorized
         else Valid
-            API->>DB: Update admins.last_login_at
-            API-->>A: 200 OK {access_token (15m), refresh_token (30d), role}
+            Backend->>Database: Update admins.last_login_at
+            Backend-->>Admin: 200 OK {access_token (15 min), refresh_token (30 days), role}
         end
 
-        U->>API: POST /auth/refresh {refresh_token}
-        API->>DB: Re-verify account is_active
-        API-->>U: 200 OK {new access_token, new refresh_token}
+        User->>Backend: POST /auth/refresh {refresh_token}
+        Backend->>Database: Re-verify account is_active
+        Backend-->>User: 200 OK {new access_token, new refresh_token}
     end
 
     %% =========================================================
     %% 3. WEBSOCKET AUTHENTICATION HANDSHAKE
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over U, R: 3. Realtime WebSocket Authentication & Keep-Alive
-        U->>API: POST /realtime/ticket (Bearer access_token)
-        API->>R: Store single-use ticket (TTL 60s) mapped to actor
-        API-->>U: 200 OK {ticket}
-        U->>WS: Connect wss://host/ws
-        U->>WS: {event: "auth", data: {ticket}}
-        WS->>R: Consume ticket atomically (single use)
-        WS-->>U: {event: "ready", data: {heartbeat_s: 20}}
+        Note over User, Redis: 3. Realtime WebSocket Authentication & Keep-Alive
+        User->>Backend: POST /realtime/ticket (Bearer access_token)
+        Backend->>Redis: Store single-use ticket (TTL 60 sec) mapped to actor
+        Backend-->>User: 200 OK {ticket}
+        User->>WebSocket: Connect wss://host/ws
+        User->>WebSocket: {event: "auth", data: {ticket}}
+        WebSocket->>Redis: Consume ticket atomically (single use)
+        WebSocket-->>User: {event: "ready", data: {heartbeat_s: 20}}
         loop Every 20 seconds
-            U->>WS: {event: "ping"}
-            WS-->>U: {event: "pong"}
+            User->>WebSocket: {event: "ping"}
+            WebSocket-->>User: {event: "pong"}
         end
-        Note over U, WS: On reconnect: app gets new ticket & re-reads<br/>state via GET /bookings/{id} or GET /me
+        Note over User, WebSocket: On reconnect: app gets new ticket & re-reads<br/>state via GET /bookings/{id} or GET /me
     end
 
     %% =========================================================
     %% 4. FILE UPLOAD PATTERN
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over U, S3: 4. Document & Photo Upload Pattern
-        U->>API: POST /uploads {filename, content_type} (PDF/JPG/PNG, max 10 MB)
-        API-->>U: 200 OK {file_key, upload_url (signed)}
-        U->>S3: PUT file directly to signed upload_url
-        S3-->>U: 200 OK
-        U->>API: PATCH /me or POST /vehicles or POST /organizations with file_key
-        API->>DB: Persist file_key in documents (or photo_key)
-        Note right of API: Detail GET responses return<br/>5-minute signed view URLs
+        Note over User, Storage: 4. Document & Photo Upload Pattern
+        User->>Backend: POST /uploads {filename, content_type} (PDF/JPG/PNG, max 10 MB)
+        Backend-->>User: 200 OK {file_key, upload_url (signed)}
+        User->>Storage: PUT file directly to signed upload_url
+        Storage-->>User: 200 OK
+        User->>Backend: PATCH /me or POST /vehicles or POST /organizations with file_key
+        Backend->>Database: Persist file_key in documents (or photo_key)
+        Note right of Backend: Detail GET responses return<br/>5-minute signed view URLs
     end
 
     %% =========================================================
     %% 5. CHANGE PHONE & LOST PHONE
     %% =========================================================
     rect rgb(240, 248, 255)
-        Note over U, TW: 5. Phone Number Change & Lost Phone Recovery
+        Note over User, Twilio: 5. Phone Number Change & Lost Phone Recovery
         alt User Has Old Phone (Self-Service)
-            U->>API: POST /auth/otp {new_phone, purpose: CHANGE_PHONE}
-            API->>TW: Send 6-digit SMS code to new_phone
-            U->>API: PATCH /me {phone: new_phone, otp_code}
-            API->>R: Verify OTP for new_phone
-            API->>DB: Update phone + log PROFILE_CHANGED
-            API-->>U: 200 OK
+            User->>Backend: POST /auth/otp {new_phone, purpose: CHANGE_PHONE}
+            Backend->>Twilio: Send 6-digit SMS code to new_phone
+            User->>Backend: PATCH /me {phone: new_phone, otp_code}
+            Backend->>Redis: Verify OTP for new_phone
+            Backend->>Database: Update phone + log PROFILE_CHANGED
+            Backend-->>User: 200 OK
         else User Lost Phone Number
-            U->>API: Raise support ticket (category: ACCOUNT)
-            A->>API: PATCH /customers/{id} or PATCH /drivers/{id} {phone: new_phone}
-            API->>DB: Update phone + insert superadmin_logs
-            API-->>U: Account accessible on new phone
+            User->>Backend: Raise support ticket (category: ACCOUNT)
+            Admin->>Backend: PATCH /customers/{id} or PATCH /drivers/{id} {phone: new_phone}
+            Backend->>Database: Update phone + insert superadmin_logs
+            Backend-->>User: Account accessible on new phone
         end
     end
 
@@ -113,25 +113,25 @@ sequenceDiagram
     %% 6. ACCOUNT DELETION (30-DAY GRACE PERIOD)
     %% =========================================================
     rect rgb(255, 238, 238)
-        Note over U, W: 6. Account Deletion Request, Cancel & 30-Day Anonymization
-        U->>API: POST /me/deletion
-        API->>DB: Check no live booking, no UNPAID fare,<br/>no open dues or unsettled earnings
+        Note over User, Celery: 6. Account Deletion Request, Cancel & 30-Day Anonymization
+        User->>Backend: POST /me/deletion
+        Backend->>Database: Check no live booking, no UNPAID fare,<br/>no open dues or unsettled earnings
         alt Blockers Exist
-            API-->>U: 409 / 422 Refused with reason
+            Backend-->>User: 409 / 422 Refused with reason
         else Clean
-            API->>DB: Set deletion_requested_at = now() + log DELETION_REQUESTED
-            API-->>U: 200 OK (30-day grace started)
+            Backend->>Database: Set deletion_requested_at = now() + log DELETION_REQUESTED
+            Backend-->>User: 200 OK (30-day grace started)
         end
 
         opt Cancelled Within 30 Days
-            U->>API: DELETE /me/deletion
-            API->>DB: Clear deletion_requested_at
-            API-->>U: 200 OK (deletion cancelled)
+            User->>Backend: DELETE /me/deletion
+            Backend->>Database: Clear deletion_requested_at
+            Backend-->>User: 200 OK (deletion cancelled)
         end
 
-        W->>DB: Daily 03:00 UTC job: find deletion_requested_at <= now() - 30d
+        Celery->>Database: Daily 03:00 UTC job: find deletion_requested_at <= now() - 30 days
         opt Direct Driver Balance < COP 20,000
-            W->>DB: Include in payout regardless of COP 20,000 minimum
+            Celery->>Database: Include in payout regardless of COP 20,000 minimum
         end
-        W->>DB: Anonymize personal data & set is_deleted = true
+        Celery->>Database: Anonymize personal data & set is_deleted = true
     end

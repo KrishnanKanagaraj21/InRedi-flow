@@ -2,79 +2,79 @@ sequenceDiagram
     autonumber
     title Inredi Phase 1 — Organization Portal & Superadmin Operations Flow
 
-    actor OA as Org Admin (6-Tab Portal)
-    actor SA as Superadmin (10-Tab Portal)
-    participant API as FastAPI Backend (/api/v1)
-    participant DB as PostgreSQL
-    participant WS as WebSocket Service
-    participant WP as Wompi Gateway
-    participant PUSH as FCM / APNs
+    actor OrgAdmin as Organization Admin (6-Tab Portal)
+    actor Superadmin as Superadmin (10-Tab Portal)
+    participant Backend as FastAPI Backend (/api/v1)
+    participant Database as PostgreSQL
+    participant WebSocket as WebSocket Service
+    participant Wompi as Wompi Gateway
+    participant PushService as Push Notifications (FCM / APNs)
 
     %% =========================================================
     %% 1. ORGANIZATION PORTAL DAY-TO-DAY OPERATIONS
     %% =========================================================
     rect rgb(235, 245, 255)
-        Note over OA, DB: 1. Organization Portal (Fleet Scope Only)
-        OA->>API: GET /drivers & GET /vehicles (own organization_id)
-        API-->>OA: Fleet status, docs, mapped vehicles, rides by month, dues
-        OA->>API: GET /bookings?month=&driver_id= (Rides tab)
-        OA->>API: GET /earnings & GET /payouts (Earnings & Payouts tab)
+        Note over OrgAdmin, Database: 1. Organization Portal (Fleet Scope Only)
+        OrgAdmin->>Backend: GET /drivers & GET /vehicles (own organization_id)
+        Backend-->>OrgAdmin: Fleet status, documents, mapped vehicles, rides by month, dues
+        OrgAdmin->>Backend: GET /bookings?month=&driver_id= (Rides tab)
+        OrgAdmin->>Backend: GET /earnings & GET /payouts (Earnings & Payouts tab)
         opt Update Company Bank Account
-            OA->>API: PATCH /me {bank details + bank cert file_key}
-            API->>DB: Reset bank_status=PENDING, bank_updated_at=now()<br/>(48h payout hold) + admin_logs (BANK_CHANGED)
-            API->>PUSH: Notify SA (REVIEW_WAITING)
+            OrgAdmin->>Backend: PATCH /me {bank details + bank certificate file_key}
+            Backend->>Database: Reset bank_status=PENDING, bank_updated_at=now()<br/>(48 hours payout hold) + admin_logs (BANK_CHANGED)
+            Backend->>PushService: Notify Superadmin (REVIEW_WAITING)
         end
         opt Deactivate or Remove Fleet Driver (Not on Live Trip)
-            OA->>API: PATCH /drivers/{id} {is_active: false}
-            API->>DB: Update driver + admin_logs (DRIVER_REMOVED)
+            OrgAdmin->>Backend: PATCH /drivers/{id} {is_active: false}
+            Backend->>Database: Update driver + admin_logs (DRIVER_REMOVED)
         end
         opt Raise Support Ticket
-            OA->>API: POST /support-tickets {category, description}
-            API->>DB: Insert support_tickets (raised_by=ORG_ADMIN)
+            OrgAdmin->>Backend: POST /support-tickets {category, description}
+            Backend->>Database: Insert support_tickets (raised_by=ORG_ADMIN)
         end
-        OA->>API: GET /organizations/{id} (Company tab — read-only)
+        OrgAdmin->>Backend: GET /organizations/{id} (Company tab — read-only)
     end
 
     %% =========================================================
     %% 2. SUPERADMIN DASHBOARD & LIVE ALERTS
     %% =========================================================
     rect rgb(235, 255, 240)
-        Note over SA, WP: 2. Superadmin Dashboard, Monitoring & Live SOS
-        SA->>API: GET /dashboard
-        API->>DB: Count live searches/trips, open SOS, pending reviews, next payout
-        API->>WP: Check Wompi available balance (alert if low for payouts)
-        API-->>SA: 200 OK (dashboard metrics + alerts)
+        Note over Superadmin, Wompi: 2. Superadmin Dashboard, Monitoring & Live SOS
+        Superadmin->>Backend: GET /dashboard
+        Backend->>Database: Count live searches/trips, open SOS, pending reviews, next payout
+        Backend->>Wompi: Check Wompi available balance (alert if low for payouts)
+        Backend-->>Superadmin: 200 OK (dashboard metrics + alerts)
 
-        WS-->>SA: sos.changed (OPEN — plays sound in portal until acknowledged)
-        SA->>API: GET /sos
-        SA->>API: PATCH /sos/{id} {status: ACKNOWLEDGED | RESOLVED, resolution_note}
-        API->>DB: Update sos_cases + superadmin_logs (SOS_ACKNOWLEDGED)
+        WebSocket-->>Superadmin: sos.changed (OPEN — plays sound in portal until acknowledged)
+        Superadmin->>Backend: GET /sos
+        Superadmin->>Backend: PATCH /sos/{id} {status: ACKNOWLEDGED | RESOLVED, resolution_note}
+        Backend->>Database: Update sos_cases + superadmin_logs (SOS_ACKNOWLEDGED)
     end
 
     %% =========================================================
     %% 3. SUPERADMIN MANAGEMENT & INTERVENTIONS
     %% =========================================================
     rect rgb(255, 248, 230)
-        Note over SA, PUSH: 3. Fleet, Customer, Booking, Payout & Ticket Actions
+        Note over Superadmin, PushService: 3. Fleet, Customer, Booking, Payout & Ticket Actions
         par Update Vehicle Ride Options Later
-            SA->>API: PATCH /vehicles/{id} {ride_option_codes}
-            API->>DB: Update vehicles + superadmin_logs (RIDE_OPTIONS_CHANGED)
+            Superadmin->>Backend: PATCH /vehicles/{id} {ride_option_codes}
+            Backend->>Database: Update vehicles + superadmin_logs (RIDE_OPTIONS_CHANGED)
         and Customer Lookup & Safety Ban
-            SA->>API: GET /customers?q=phone_or_name
-            SA->>API: GET /customers/{id} (family links, guests, bookings, tickets)
-            SA->>API: PATCH /customers/{id} {is_active: false, disabled_reason}
-            API->>DB: Disable customer + superadmin_logs (ACCOUNT_DISABLED)
+            Superadmin->>Backend: GET /customers?q=phone_or_name
+            Superadmin->>Backend: GET /customers/{id} (family links, guests, bookings, tickets)
+            Superadmin->>Backend: PATCH /customers/{id} {is_active: false, disabled_reason}
+            Backend->>Database: Disable customer + superadmin_logs (ACCOUNT_DISABLED)
         and Force-Close Stuck Trip
-            SA->>API: GET /bookings?stuck=true
-            SA->>API: POST /bookings/{id}/status {status: COMPLETED, reason}
-            API->>DB: Close at locked fare + superadmin_logs (TRIP_CLOSED)
+            Superadmin->>Backend: GET /bookings?stuck=true
+            Superadmin->>Backend: POST /bookings/{id}/status {status: COMPLETED, reason}
+            Backend->>Database: Close at locked fare + superadmin_logs (TRIP_CLOSED)
         and Payout Oversight
-            SA->>API: GET /payouts?cycle=&status=
-            Note right of SA: Monitor PENDING, SUBMITTED, PAID, FAILED, WAITING_FUNDS
+            Superadmin->>Backend: GET /payouts?cycle=&status=
+            Note right of Superadmin: Monitor PENDING, SUBMITTED, PAID, FAILED, WAITING_FUNDS
         and Resolve Support Ticket
-            SA->>API: GET /support-tickets?category=&status=
-            SA->>API: PATCH /support-tickets/{id} {status: RESOLVED, resolution_note, refund_minor?}
-            API->>PUSH: Notify reporter (TICKET_UPDATED)
+            Superadmin->>Backend: GET /support-tickets?category=&status=
+            Superadmin->>Backend: PATCH /support-tickets/{id} {status: RESOLVED, resolution_note, refund_minor?}
+            Backend->>PushService: Notify reporter (TICKET_UPDATED)
         end
     end
 
@@ -82,8 +82,8 @@ sequenceDiagram
     %% 4. AUDIT LOGS (READ-ONLY, SUPERADMIN ONLY)
     %% =========================================================
     rect rgb(245, 238, 255)
-        Note over SA, DB: 4. Unified Audit Log Viewer (4 Append-Only Tables)
-        SA->>API: GET /logs?actor_type=SUPERADMIN|ORG_ADMIN|CUSTOMER|DRIVER&actor_id&action&from&to
-        API->>DB: Query superadmin_logs / admin_logs / customer_logs / driver_logs
-        API-->>SA: 200 OK {items, page, total}
+        Note over Superadmin, Database: 4. Unified Audit Log Viewer (4 Append-Only Tables)
+        Superadmin->>Backend: GET /logs?actor_type=SUPERADMIN|ORG_ADMIN|CUSTOMER|DRIVER&actor_id&action&from&to
+        Backend->>Database: Query superadmin_logs / admin_logs / customer_logs / driver_logs
+        Backend-->>Superadmin: 200 OK {items, page, total}
     end
