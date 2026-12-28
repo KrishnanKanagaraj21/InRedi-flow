@@ -1,0 +1,94 @@
+sequenceDiagram
+    autonumber
+    title Inredi Phase 1 — Payment Settlement, Cash Confirmation, Refunds & Wompi Webhooks
+
+    actor D as Driver
+    actor C as Customer (Payer)
+    actor SA as Superadmin
+    participant API as FastAPI Backend (/api/v1)
+    participant DB as PostgreSQL
+    participant WP as Wompi Gateway
+    participant W as Celery (15-min Check)
+    participant PUSH as FCM / APNs
+
+    %% =========================================================
+    %% 1. CARD SETTLEMENT AFTER TRIP END (ASYNC, NEVER BLOCKS END)
+    %% =========================================================
+    rect rgb(235, 245, 255)
+        Note over D, WP: 1. Card Fare Settlement (Triggered After COMPLETED / ENDED_EARLY)
+        alt Hold Still Valid & final == quoted
+            API->>WP: Capture full hold (ref = payment.id)
+        else Hold Valid & final < quoted (Early End)
+            API->>WP: Partial capture (PARTIAL_CAPTURE)<br/>OR capture full + refund diff (CAPTURE_AND_REFUND / HOLD_DIFFERENCE)
+        else Hold Expired Before Capture
+            API->>WP: Direct charge on saved card (settlement_path = DIRECT_CHARGE)
+        end
+
+        alt Capture / Direct Charge Succeeds
+            WP-->>API: APPROVED (or webhook POST /webhooks/wompi)
+            API->>DB: payments.status=CAPTURED, captured_minor, captured_at, wompi_fee_minor
+            API->>DB: Insert earnings (type=CARD_FARE, 85% of final_fare,<br/>status=PENDING, available_at = captured_at + 48h)
+            Note right of DB: Payee is driver_id (DIRECT) or<br/>frozen bookings.organization_id (FLEET)
+        else Direct Charge Fails
+            WP-->>API: DECLINED
+            API->>WP: Create 7-day Wompi payment link
+            WP-->>API: {wompi_link_ref, link_url}
+            API->>DB: payments.status=UNPAID, link_url, link_expires_at=+7d
+            API->>PUSH: Notify C (FARE_UNPAID — blocks new bookings)
+            C->>API: POST /payments/{id}/settle {payment_source_id | method: LINK}
+            WP->>API: POST /webhooks/wompi (payment link paid / tx approved)
+            API->>DB: payments.status = PAID_BY_LINK (or CAPTURED) + insert earnings (85%)
+            Note right of C: Unpaid fare cleared — customer can book again
+        end
+    end
+
+    %% =========================================================
+    %% 2. CASH RIDE CONFIRMATION
+    %% =========================================================
+    rect rgb(235, 255, 240)
+        Note over D, DB: 2. Cash Ride Confirmation at Drop-Off (No payments Row)
+        D->>API: POST /bookings/{id}/status {COMPLETED, cash: {status, collected_minor}}
+        alt cash.status == FULL
+            API->>DB: bookings.cash_status=FULL, cash_collected_minor=final_fare_minor
+            API->>DB: Insert dues (amount_minor = 15% of final fare, status=OPEN)
+        else cash.status == SHORT / REFUSED / DISPUTED
+            API->>DB: bookings.cash_status & cash_collected_minor recorded
+            API->>DB: Auto-insert support_tickets (raised_by=SYSTEM, category=CASH_SHORTFALL)
+            Note right of DB: Default: NO dues created until ticket resolved —<br/>rider's card is NEVER charged
+        end
+    end
+
+    %% =========================================================
+    %% 3. SUPPORT REFUND FLOW (CARD RIDES ONLY)
+    %% =========================================================
+    rect rgb(255, 248, 230)
+        Note over C, WP: 3. Support Ticket & Card Refund (85% Driver / 15% Inredi)
+        C->>API: POST /support-tickets {category: REFUND_REQUEST, booking_id, refund_reason, description}
+        API->>DB: Insert support_tickets (status=OPEN)
+        SA->>API: PATCH /support-tickets/{id} {status: RESOLVED, resolution_note, refund_minor}
+        API->>DB: Validate total refunded <= captured_minor
+        API->>DB: Insert refunds (reason=SUPPORT, status=REQUESTED, requested_by=SA)
+        API->>WP: Request card refund for refund_minor
+        WP-->>API: Refund APPROVED (or webhook / 15-min poll)
+        API->>DB: Update refunds=APPROVED, payments=PARTIAL_REFUND|REFUNDED
+        API->>DB: Insert negative earnings (type=REFUND_SHARE, -85% of refund_minor)
+        API->>DB: Insert superadmin_logs (REFUND_ISSUED)
+        API->>PUSH: Notify C (REFUND_ISSUED) & D/OA (TICKET_UPDATED)
+    end
+
+    %% =========================================================
+    %% 4. IDEMPOTENT WOMPI WEBHOOK & 15-MIN UNKNOWN RECONCILIATION
+    %% =========================================================
+    rect rgb(255, 238, 238)
+        Note over WP, W: 4. Wompi Webhook & Timeout Safety (Never Retry a Charge Blindly)
+        WP->>API: POST /webhooks/wompi (event payload + signature)
+        API->>API: Verify Wompi event signature
+        API->>DB: Forward-only state update (safe to deliver twice)
+        Note right of DB: Transaction approved/declined/voided -> payments<br/>Payment link paid -> PAID_BY_LINK or dues_payments=PAID<br/>Payout result -> payouts=PAID or FAILED
+        API-->>WP: 200 OK
+
+        W->>DB: Every 15 min: find payments & refunds with status = UNKNOWN
+        W->>WP: Query Wompi API by reference
+        WP-->>W: Authoritative transaction/refund status
+        W->>DB: Move status forward (idempotent)
+    end

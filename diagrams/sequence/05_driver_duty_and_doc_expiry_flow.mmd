@@ -1,0 +1,90 @@
+sequenceDiagram
+    autonumber
+    title Inredi Phase 1 — Driver Duty Gates, Live GPS & Document Expiry Flow
+
+    actor D as Driver
+    actor SA as Superadmin
+    participant API as FastAPI Backend (/api/v1)
+    participant WS as WebSocket Service (/ws)
+    participant DB as PostgreSQL
+    participant R as Redis (GEO)
+    participant W as Celery Beat (Daily 00:05)
+    participant PUSH as FCM / APNs
+
+    %% =========================================================
+    %% 1. GOING ON DUTY (ALL 13 BLOCKERS CHECKED AT ONCE)
+    %% =========================================================
+    rect rgb(235, 245, 255)
+        Note over D, R: 1. Going On Duty — Complete Eligibility Gate
+        D->>API: PUT /driver/duty {on_duty: true, lat, lng}
+        API->>DB: Evaluate ALL blockers together:
+        Note right of DB: ACCOUNT_DISABLED, DRIVER_NOT_APPROVED,<br/>VEHICLE_NOT_APPROVED, DRIVER_DOCUMENT_EXPIRED,<br/>VEHICLE_DOCUMENT_EXPIRED, CITY_NOT_ACTIVE,<br/>ORGANIZATION_DISABLED, NO_VEHICLE_MAPPED,<br/>VEHICLE_DISABLED, NO_RIDE_OPTIONS,<br/>DUES_OVERDUE (>7d), DUES_OVER_LIMIT (>100k), POSITION_STALE
+
+        alt One or More Blockers Found
+            API-->>D: 403 DUTY_BLOCKED {details: {blockers: [...]}}
+            Note right of D: App displays each blocker with action<br/>(e.g., "SOAT expired — Upload", "Dues — Pay now")
+        else All Checks Pass
+            API->>DB: Set drivers.is_on_duty=true, duty_started_at=now(), off_duty_requested=false
+            API->>R: GEOADD drivers:{city_id} lng lat driver_id
+            API->>DB: Insert driver_logs (ON_DUTY)
+            API-->>D: 200 OK {on_duty: true}
+            WS-->>D: driver.duty.changed {on_duty: true}
+        end
+    end
+
+    %% =========================================================
+    %% 2. LIVE GPS STREAMING & OFF-DUTY REQUEST
+    %% =========================================================
+    rect rgb(235, 255, 240)
+        Note over D, R: 2. Live GPS Updates & Graceful Off-Duty
+        loop Every 10s On Duty (Every 4s During Active Trip)
+            D->>WS: driver.location {lat, lng, accuracy_m, heading, speed, recorded_at, booking_id?}
+            WS->>R: Update GEO position & last-seen timestamp
+            opt Active Trip (ASSIGNED / ARRIVED / IN_PROGRESS)
+                WS->>DB: Update bookings.last_location, last_location_at, actual_distance_m
+                WS-->>D: (Broadcast booking.location to customer & teen's adult)
+            end
+        end
+
+        D->>API: PUT /driver/duty {on_duty: false}
+        alt Driver Has Live Trip
+            API->>DB: Set drivers.off_duty_requested = true
+            API-->>D: 200 OK (Will go Off Duty when trip ends)
+        else No Live Trip
+            API->>DB: Set is_on_duty = false + driver_logs (OFF_DUTY)
+            API->>R: ZREM driver from GEO index
+            WS-->>D: driver.duty.changed {on_duty: false}
+        end
+    end
+
+    %% =========================================================
+    %% 3. DAILY DOCUMENT EXPIRY JOB & RENEWAL
+    %% =========================================================
+    rect rgb(255, 248, 230)
+        Note over D, PUSH: 3. Document Expiry Alerts (30d / 7d), Auto Duty Block & Renewal
+        W->>DB: Daily 00:05 America/Bogota — scan documents.valid_until
+        Note right of DB: Dated docs: DRIVER_LICENCE, CONTROL_CARD,<br/>SOAT, RTM, OPERATING_CARD, LIABILITY_INSURANCE
+
+        loop Expiring in 30 Days or 7 Days
+            W->>DB: Insert notifications (DOCUMENT_EXPIRING)
+            W->>PUSH: Alert Driver (and OA if fleet)
+        end
+
+        loop Expired Today (valid_until < today)
+            W->>DB: Insert notifications (DOCUMENT_EXPIRED)
+            W->>PUSH: Alert Driver (and OA if fleet)
+            alt Driver Currently on Live Trip
+                W->>DB: Set off_duty_requested = true (ends duty after trip)
+            else Not on Live Trip
+                W->>DB: Set is_on_duty = false
+                W->>R: Remove driver from GEO index
+                WS-->>D: driver.duty.changed {on_duty: false, reason: "DOCUMENT_EXPIRED"}
+            end
+        end
+
+        D->>API: POST /uploads (renewed document file)
+        D->>API: PATCH /me or PATCH /vehicles/{id} (replaces file_key in same row)
+        SA->>API: PATCH /drivers/{id} or PATCH /vehicles/{id} (enters new valid_until)
+        API->>DB: Update documents.valid_until + superadmin_logs
+        API->>PUSH: Notify D (REVIEW_RESULT) — duty gate clears
+    end

@@ -1,0 +1,128 @@
+sequenceDiagram
+    autonumber
+    title Inredi Phase 1 — Trip Execution, PIN, Chat, SOS, Stuck Monitor & Ratings
+
+    actor D as Driver
+    actor C as Customer / Adult
+    actor SA as Superadmin
+    participant API as FastAPI Backend (/api/v1)
+    participant WS as WebSocket Service
+    participant DB as PostgreSQL
+    participant W as Celery (5-min Stuck Monitor)
+    participant TW as Twilio (SMS)
+    participant PUSH as FCM / APNs
+
+    %% =========================================================
+    %% 1. ARRIVAL & 5-MINUTE NO-SHOW WINDOW
+    %% =========================================================
+    rect rgb(235, 245, 255)
+        Note over D, PUSH: 1. Driver Arrival & 5-Minute No-Show Timer
+        D->>API: POST /bookings/{id}/status {status: "ARRIVED"}
+        API->>DB: Verify driver within 150m of pickup & GPS accuracy <= 50m
+        API->>DB: Set status=ARRIVED, arrived_at=now()
+        WS-->>C: booking.changed (ARRIVED)
+        API->>PUSH: Notify C (DRIVER_ARRIVED) — "Share 4-digit PIN"
+
+        opt No Rider After 5 Minutes
+            D->>API: POST /bookings/{id}/status {status: "NO_SHOW"}
+            API->>DB: Verify now() >= arrived_at + 5 min
+            API->>DB: Set status=NO_SHOW, final_fare_minor=0, ended_at=now()
+            Note right of API: Card hold voided — no rider penalty in Phase 1
+            WS-->>C: booking.changed (NO_SHOW)
+        end
+    end
+
+    %% =========================================================
+    %% 2. 4-DIGIT PIN VERIFICATION & TRIP START
+    %% =========================================================
+    rect rgb(235, 255, 240)
+        Note over D, C: 2. Pickup PIN Check (5 Wrong Tries -> 1-Minute Lock)
+        D->>API: POST /bookings/{id}/status {status: "IN_PROGRESS", pin: "1234"}
+        API->>DB: Check pin_locked_until <= now()
+        alt Locked
+            API-->>D: 429 / 403 PIN_LOCKED
+        else Wrong PIN
+            API->>DB: Increment pin_attempts (if 5 -> pin_locked_until = +1 min)
+            API-->>D: 422 PIN_INVALID
+        else Valid PIN
+            API->>DB: Set status=IN_PROGRESS, started_at=now()
+            WS-->>C: booking.changed (IN_PROGRESS)
+            opt rider_type == TEEN
+                API->>PUSH: Notify Adult (TEEN_TRIP_UPDATE — trip started)
+            end
+        end
+    end
+
+    %% =========================================================
+    %% 3. LIVE TRIP, CHAT, SOS & STUCK TRIP CHECK
+    %% =========================================================
+    rect rgb(255, 248, 230)
+        Note over D, SA: 3. Active Trip: Live GPS, Chat, SOS & Stuck Trip Monitor
+        par Live GPS (Every 4 Seconds)
+            D->>WS: driver.location {lat, lng, accuracy_m, booking_id}
+            WS->>DB: Update last_location, last_location_at, actual_distance_m
+            WS-->>C: booking.location (to rider & teen's adult)
+        and Trip Chat (Active Assignment -> Trip End)
+            C->>API: POST /bookings/{id}/messages {body} (max 500 chars)
+            API->>DB: Insert messages (sender_type=CUSTOMER, sent_at)
+            WS-->>D: message.created
+            D->>API: POST /bookings/{id}/messages {body}
+            API->>DB: Insert messages (sender_type=DRIVER, sent_at)
+            WS-->>C: message.created
+        and SOS Emergency Button
+            C->>API: POST /sos {booking_id, lat?, lng?} (D can also raise)
+            API->>DB: Insert sos_cases (status=OPEN) FIRST
+            WS-->>SA: sos.changed (OPEN — portal plays live sound alert)
+            API->>TW: Alert customer emergency_contacts (max 5)
+            Note right of C: Device app also dials Colombia emergency 123
+            SA->>API: PATCH /sos/{id} {status: ACKNOWLEDGED}
+            SA->>API: PATCH /sos/{id} {status: RESOLVED, resolution_note}
+            API->>DB: Update sos_cases + superadmin_logs (SOS_ACKNOWLEDGED)
+        and Stuck Trip Monitor (Every 5 Minutes)
+            W->>DB: Find IN_PROGRESS where elapsed > 3x planned + 60m<br/>OR now() - last_location_at > 30m
+            W->>DB: Set checkin_prompted_at = now()
+            W->>PUSH: Prompt Driver: "Did your trip end?"
+            alt Driver Still on Trip
+                D->>API: POST /bookings/{id}/status {status: "IN_PROGRESS"}
+                API->>DB: Acknowledge check-in (continues trip)
+            else Superadmin Closes Stuck Trip
+                SA->>API: POST /bookings/{id}/status {status: "COMPLETED", reason}
+                API->>DB: Set status=COMPLETED, closed_by_admin_id, locked fare<br/>+ superadmin_logs (TRIP_CLOSED)
+            end
+        end
+    end
+
+    %% =========================================================
+    %% 4. TRIP END MODES & TWO-WAY RATINGS
+    %% =========================================================
+    rect rgb(255, 238, 238)
+        Note over D, C: 4. Trip Completion, Early End & 7-Day Ratings
+        D->>API: POST /bookings/{id}/status {COMPLETED | ENDED_EARLY, early_end_reason?, cash?}
+        alt Normal End (COMPLETED)
+            API->>DB: final_fare_minor = quoted_fare_minor (locked)
+        else Early End — Rider Request (ENDED_EARLY, RIDER_REQUEST)
+            API->>API: Re-price using actual_distance_m & scaled duration,<br/>same constants & surcharges, capped at quoted_fare_minor
+            API->>DB: Save final_fare_minor
+        else Early End — Safety Stop (ENDED_EARLY, SAFETY)
+            API->>DB: final_fare_minor = 0
+            API->>DB: Auto-create support_tickets (raised_by=SYSTEM, category=SAFETY_REVIEW)
+        end
+        API->>DB: Compute commission_minor (15%) & commission_iva_minor (19% inside 15%)<br/>Insert driver_logs (TRIP_ENDED)
+        opt off_duty_requested == true
+            API->>DB: Apply is_on_duty = false now that trip ended
+        end
+        WS-->>C: booking.changed (receipt + fare breakdown)
+        API->>PUSH: Notify C (TRIP_ENDED, RATING_REQUEST) & D (RATING_REQUEST)
+        opt rider_type == TEEN
+            API->>PUSH: Notify Adult (TEEN_TRIP_UPDATE — trip ended)
+        end
+        Note right of API: Trip completion NEVER waits for card capture!
+
+        par Two-Way Ratings (Within 7 Days)
+            C->>API: POST /bookings/{id}/ratings {stars: 1..5, comment?}
+            API->>DB: Insert ratings (unique booking_id + type) & refresh driver rating_avg
+        and Driver Rates Customer
+            D->>API: POST /bookings/{id}/ratings {stars: 1..5, comment?}
+            API->>DB: Insert ratings & refresh customer rating_avg (shown once count >= 5)
+        end
+    end

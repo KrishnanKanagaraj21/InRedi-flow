@@ -1,0 +1,97 @@
+sequenceDiagram
+    autonumber
+    title Inredi Phase 1 — Guests & Teen (14–17) Family Link + Ride Approval Flow
+
+    actor A as Adult Customer (18+)
+    actor T as Teen (14–17)
+    actor G as Guest
+    actor SA as Superadmin
+    participant API as FastAPI Backend (/api/v1)
+    participant DB as PostgreSQL
+    participant TW as Twilio (SMS)
+    participant PUSH as FCM / APNs
+    participant WP as Wompi Gateway
+    participant W as Celery Beat (Daily)
+
+    %% =========================================================
+    %% 1. SAVED GUESTS & GUEST BOOKING
+    %% =========================================================
+    rect rgb(235, 245, 255)
+        Note over A, TW: 1. Saved Guests & Booking for Someone Else
+        A->>API: POST /guests {name, phone} (manual or phone contacts)
+        API->>DB: Upsert customer_guests (unique customer_id + phone)
+        API-->>A: 200 OK {guest_id}
+        A->>API: POST /bookings {quote_token, rider_type: GUEST, customer_guest_id, payment_method}
+        API->>DB: Check unique index live_guest (one live booking per guest)
+        API->>DB: payer_customer_id = adult customer_id
+        Note over A, G: After driver accepts offer (ASSIGNED):
+        API->>TW: SMS to Guest ONLY: driver name, plate & 4-digit PIN
+        Note right of G: Guest has no app access —<br/>Adult pays and rates the trip
+    end
+
+    %% =========================================================
+    %% 2. TEEN FAMILY LINK INVITATION & APPROVAL
+    %% =========================================================
+    rect rgb(235, 255, 240)
+        Note over A, SA: 2. Teen (14–17) Family Link Creation & Verification
+        A->>API: POST /uploads (GUARDIAN_ID, TEEN_ID, CIVIL_REGISTRY)
+        A->>API: POST /family {teen_name, teen_phone, documents[]}
+        API->>DB: Insert family_members (status=INVITED, invite_expires_at=+48h)
+        API->>DB: Insert documents (linked to family_member_id)
+        API->>PUSH: Notify Teen (FAMILY_INVITE) + SMS invite
+        T->>API: POST /auth/otp + /auth/otp/verify (using teen_phone)
+        T->>API: POST /family/{id}/accept {birth_date, consents}
+        API->>DB: Verify age 14-17 & invite not expired
+        API->>DB: Set teen_customer_id, status=PENDING
+        API->>PUSH: Notify SA (REVIEW_WAITING)
+        SA->>API: GET /family?status=PENDING
+        SA->>API: PATCH /family/{id} {status: APPROVED|ON_HOLD|REJECTED, review_note}
+        API->>DB: Update family_members + superadmin_logs (REVIEW_DECISION)
+        API->>PUSH: Notify Adult & Teen (FAMILY_REVIEWED)
+    end
+
+    %% =========================================================
+    %% 3. TEEN RIDE BOOKING & 3-MIN GUARDIAN APPROVAL
+    %% =========================================================
+    rect rgb(255, 248, 230)
+        Note over T, WP: 3. Teen Ride Booking (Adult's Card Only, 3-Min Approval)
+        T->>API: POST /quotes {pickup, dropoff}
+        API-->>T: Fixed fares + quote_token (5 min)
+        T->>API: POST /bookings {quote_token, rider_type: TEEN, teen_customer_id}
+        Note right of API: Can also be booked by Adult selecting "My teen"
+        API->>DB: Verify family_members.status == APPROVED
+        API->>DB: Verify unique index live_teen & adult has no UNPAID fare
+        API->>DB: Insert bookings (status=PENDING_APPROVAL,<br/>payer_customer_id=adult, guardian_approval_expires_at=+3m)
+        API->>PUSH: Notify Adult (GUARDIAN_APPROVAL_REQUEST)
+        API->>TW: SMS Adult with route, fare & approval prompt
+        API-->>T: 201 Created (3-min countdown waiting screen)
+
+        alt Adult Approves Within 3 Minutes
+            A->>API: POST /bookings/{id}/approval {approve: true, payment_source_id}
+            API->>DB: guardian_approval_status=APPROVED, status=PAYMENT_PENDING
+            API->>WP: Place card hold on Adult's saved card
+            WP-->>API: Hold AUTHORIZED
+            API->>DB: booking.status = SEARCHING
+            Note over A, T: During lifecycle, Adult receives WS booking.changed<br/>and Push TEEN_TRIP_UPDATE at ASSIGNED, IN_PROGRESS, and END
+        else Adult Declines
+            A->>API: POST /bookings/{id}/approval {approve: false}
+            API->>DB: guardian_approval_status=DECLINED, status=DECLINED, cancelled_by=GUARDIAN
+            API-->>T: WS booking.changed (DECLINED)
+        else 3-Minute Timer Expires
+            W->>DB: guardian_approval_status=EXPIRED, status=EXPIRED, cancelled_by=SYSTEM
+            W-->>T: WS booking.changed (EXPIRED)
+        end
+    end
+
+    %% =========================================================
+    %% 4. REVOKING LINK & TURNING 18
+    %% =========================================================
+    rect rgb(255, 238, 238)
+        Note over A, W: 4. Ending a Family Link (Manual or Teen Turns 18)
+        opt Adult Revokes Link
+            A->>API: DELETE /family/{id}
+            API->>DB: Set family_members.is_active = false
+        end
+        W->>DB: Daily job checks customers where type=TEEN & age >= 18
+        W->>DB: Promote customers.type = ADULT & set family_members.is_active = false
+    end
